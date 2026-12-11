@@ -172,4 +172,35 @@ describe('workspace → document → invited Viewer cannot edit', () => {
     expect(expired.body.code).toBe('SHARE_LINK_INVALID');
     expect((await linked.get<ApiError>(`/documents/${document.id}`)).status).toBe(404);
   });
+
+  it('joining the workspace with a higher role reconnects an open read-only socket with the new permissions', async () => {
+    const shared = await owner.http.put(`/documents/${document.id}/shares`, { email: outsider.email, level: 'VIEW' });
+    expect(shared.status).toBe(200);
+
+    const live = connectCollab(stack.collabUrl, document.id, outsider.token);
+    clients.push(live);
+    await live.synced();
+
+    const invite = await owner.http.post<InvitationBody>(`/workspaces/${workspaceId}/invitations`, {
+      email: outsider.email,
+      role: 'EDITOR',
+    });
+    expect(invite.status).toBe(201);
+    expect((await outsider.http.post(`/invitations/${invite.body.id}/accept`)).status).toBe(200);
+
+    await waitFor(() => live.closeCodes.includes(4409), { timeoutMs: 5_000, message: 'the read-only socket to be closed with permissions-changed' });
+
+    const reopened = connectCollab(stack.collabUrl, document.id, outsider.token);
+    clients.push(reopened);
+    await reopened.synced();
+    appendParagraph(reopened.doc, 'joined-editor', 'written after joining as Editor');
+
+    const crdt = stack.collab.get(CrdtStoreService);
+    await waitFor(async () => {
+      const { doc } = await crdt.load(document.id);
+      const text = documentText(doc);
+      doc.destroy();
+      return text.includes('written after joining as Editor');
+    }, { timeoutMs: 10_000, message: 'the new Editor edit to be persisted' });
+  });
 });

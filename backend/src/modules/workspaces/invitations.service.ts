@@ -12,6 +12,7 @@ import { Prisma } from '../../generated/prisma/client.js';
 import { WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
+import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import type { WorkspaceInvitationJob } from '../notifications/jobs/notification-jobs.js';
 import { WorkspaceAccessService } from './access/workspace-access.service.js';
 import { CreateInvitationDto, InvitationDto } from './dto/invitation.dto.js';
@@ -48,6 +49,7 @@ export class InvitationsService {
     private readonly access: WorkspaceAccessService,
     private readonly planLimits: PlanLimitsService,
     private readonly workspaces: WorkspacesService,
+    private readonly collabBus: CollabBusService,
     private readonly cls: ClsService,
     @InjectQueue(QUEUES.NOTIFICATIONS) private readonly notifications: Queue,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
@@ -175,6 +177,7 @@ export class InvitationsService {
         });
         if (count === 0 && !already) throw invalidInvitation();
       });
+      await this.collabBus.publish({ type: 'access-changed', workspaceId: invitation.workspaceId });
       this.logger.log({ event: 'workspace.invitation_accepted', workspaceId: invitation.workspaceId, userId: user.id });
     }
     return this.workspaces.get(user.id, invitation.workspaceId);
