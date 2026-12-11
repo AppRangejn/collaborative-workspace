@@ -3,6 +3,11 @@ import { NotFoundAppException } from '../../common/exceptions/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { ListNotificationsQueryDto, NotificationDto, UnreadCountDto } from './dto/notification.dto.js';
 
+function withCurrentTitle(payload: Record<string, unknown>, title: string | undefined): Record<string, unknown> {
+  if (!('documentTitle' in payload) || title === undefined) return payload;
+  return { ...payload, documentTitle: title || 'Untitled' };
+}
+
 @Injectable()
 export class NotificationsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -14,7 +19,7 @@ export class NotificationsService {
         ...(query.unreadOnly && { readAt: null }),
         ...(query.before && { createdAt: { lt: new Date(query.before) } }),
       },
-      include: { actor: { select: { id: true, name: true } } },
+      include: { actor: { select: { id: true, name: true } }, document: { select: { title: true } } },
       orderBy: { createdAt: 'desc' },
       take: query.limit ?? 30,
     });
@@ -24,7 +29,7 @@ export class NotificationsService {
       workspaceId: n.workspaceId,
       documentId: n.documentId,
       actor: n.actor,
-      payload: (n.payload ?? {}) as Record<string, unknown>,
+      payload: withCurrentTitle((n.payload ?? {}) as Record<string, unknown>, n.document?.title),
       readAt: n.readAt?.toISOString() ?? null,
       createdAt: n.createdAt.toISOString(),
     }));

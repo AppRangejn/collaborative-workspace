@@ -47,6 +47,8 @@ export function Toolbar({ editor, onImage, uploading }: ToolbarProps) {
       italic: current.isActive('italic'),
       strike: current.isActive('strike'),
       link: current.isActive('link'),
+      canUndo: current.can().undo(),
+      canRedo: current.can().redo(),
     }),
   });
 
@@ -63,6 +65,13 @@ export function Toolbar({ editor, onImage, uploading }: ToolbarProps) {
 
   return (
     <div role="toolbar" aria-label="Formatting" className="sticky top-0 z-10 flex flex-wrap items-center gap-0.5 border-b border-zinc-200 bg-white/95 py-1 backdrop-blur">
+      <ToolButton label="Undo" disabled={!state.canUndo} onClick={() => editor.chain().focus().undo().run()}>
+        ↶
+      </ToolButton>
+      <ToolButton label="Redo" disabled={!state.canRedo} onClick={() => editor.chain().focus().redo().run()}>
+        ↷
+      </ToolButton>
+      <span className="mx-1 h-5 w-px bg-zinc-200" aria-hidden />
       <ToolButton label="Text" active={state.paragraph} onClick={() => editor.chain().focus().setParagraph().run()}>
         Text
       </ToolButton>

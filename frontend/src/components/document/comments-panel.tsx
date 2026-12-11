@@ -1,7 +1,7 @@
 'use client';
 
 import type { Editor } from '@tiptap/react';
-import { useState } from 'react';
+import { Fragment, useId, useRef, useState } from 'react';
 import { browserApi } from '@/lib/api/browser';
 import type { Comment, Thread, UserRef } from '@/lib/api/contracts';
 import { ApiError, errorMessage } from '@/lib/api/errors';
@@ -11,6 +11,7 @@ import { Alert } from '../ui/alert';
 import { Button } from '../ui/button';
 import { formatDateTime } from '../ui/format';
 import { EmptyState, ErrorState, SkeletonList } from '../ui/states';
+import { activeMentionQuery, filterCandidates, insertMention, resolveMentions, splitMentions, type MentionQuery } from './mentions';
 import { Panel } from './panel';
 
 interface CommentsPanelProps {
@@ -32,10 +33,54 @@ function Composer({
   mentionCandidates: UserRef[];
   onSubmit: (body: string, mentionedUserIds: string[]) => Promise<void>;
 }) {
+  const textarea = useRef<HTMLTextAreaElement>(null);
+  const listId = useId();
   const [body, setBody] = useState('');
-  const [mentions, setMentions] = useState<string[]>([]);
+  const [picked, setPicked] = useState<UserRef[]>([]);
+  const [query, setQuery] = useState<MentionQuery | null>(null);
+  const [highlighted, setHighlighted] = useState(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const suggestions = query ? filterCandidates(mentionCandidates, query.query) : [];
+  const open = suggestions.length > 0;
+  const known = [...picked, ...mentionCandidates.filter((candidate) => !picked.some((user) => user.id === candidate.id))];
+  const mentioned = resolveMentions(body, known);
+
+  const track = (text: string, caret: number) => {
+    setBody(text);
+    setQuery(activeMentionQuery(text, caret));
+    setHighlighted(0);
+  };
+
+  const choose = (user: UserRef) => {
+    const element = textarea.current;
+    if (!query || !element) return;
+    const edit = insertMention(body, query, element.selectionStart, user);
+    setBody(edit.text);
+    setPicked((current) => (current.some((existing) => existing.id === user.id) ? current : [...current, user]));
+    setQuery(null);
+    requestAnimationFrame(() => {
+      element.focus();
+      element.setSelectionRange(edit.caret, edit.caret);
+    });
+  };
+
+  const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!open) return;
+    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault();
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      setHighlighted((current) => (current + step + suggestions.length) % suggestions.length);
+    } else if (event.key === 'Enter' || event.key === 'Tab') {
+      event.preventDefault();
+      const user = suggestions[highlighted];
+      if (user) choose(user);
+    } else if (event.key === 'Escape') {
+      event.preventDefault();
+      setQuery(null);
+    }
+  };
 
   const submit = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -43,9 +88,10 @@ function Composer({
     setPending(true);
     setError(null);
     try {
-      await onSubmit(body.trim(), mentions);
+      await onSubmit(body.trim(), mentioned);
       setBody('');
-      setMentions([]);
+      setPicked([]);
+      setQuery(null);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -55,45 +101,82 @@ function Composer({
 
   return (
     <form onSubmit={(event) => void submit(event)} className="flex flex-col gap-2">
-      <textarea
-        value={body}
-        onChange={(event) => setBody(event.target.value)}
-        placeholder={placeholder}
-        maxLength={10000}
-        rows={3}
-        aria-label={placeholder}
-        className="w-full rounded-md border border-zinc-300 p-2 text-sm focus:border-zinc-900 focus:outline-none"
-      />
-      {mentionCandidates.length > 0 && (
-        <details className="text-xs text-zinc-600">
-          <summary className="cursor-pointer select-none">Mention people{mentions.length > 0 ? ` (${mentions.length})` : ''}</summary>
-          <ul className="mt-1 flex max-h-32 flex-col gap-1 overflow-y-auto">
-            {mentionCandidates.map((candidate) => (
-              <li key={candidate.id}>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={mentions.includes(candidate.id)}
-                    onChange={(event) =>
-                      setMentions((current) =>
-                        event.target.checked ? [...current, candidate.id] : current.filter((id) => id !== candidate.id),
-                      )
-                    }
-                  />
-                  @{candidate.name}
-                </label>
-              </li>
+      <div className="relative">
+        <textarea
+          ref={textarea}
+          value={body}
+          onChange={(event) => track(event.target.value, event.target.selectionStart)}
+          onSelect={(event) => setQuery(activeMentionQuery(event.currentTarget.value, event.currentTarget.selectionStart))}
+          onKeyDown={onKeyDown}
+          onBlur={() => setQuery(null)}
+          placeholder={placeholder}
+          maxLength={10000}
+          rows={3}
+          aria-label={placeholder}
+          role="combobox"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          aria-controls={listId}
+          aria-activedescendant={open ? `${listId}-${highlighted}` : undefined}
+          className="w-full rounded-md border border-zinc-300 p-2 text-sm focus:border-zinc-900 focus:outline-none"
+        />
+        {open && (
+          <div
+            id={listId}
+            role="listbox"
+            aria-label="Mention suggestions"
+            className="absolute left-0 right-0 top-full z-20 mt-1 max-h-48 overflow-y-auto rounded-md border border-zinc-200 bg-white py-1 shadow-lg"
+          >
+            {suggestions.map((user, index) => (
+              <div
+                key={user.id}
+                id={`${listId}-${index}`}
+                role="option"
+                tabIndex={-1}
+                aria-selected={index === highlighted}
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  choose(user);
+                }}
+                onMouseEnter={() => setHighlighted(index)}
+                className={index === highlighted ? 'cursor-pointer bg-zinc-100 px-3 py-1.5 text-sm' : 'cursor-pointer px-3 py-1.5 text-sm'}
+              >
+                @{user.name}
+              </div>
             ))}
-          </ul>
-        </details>
-      )}
+          </div>
+        )}
+      </div>
       {error && <Alert tone="error">{error}</Alert>}
-      <div className="flex justify-end">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs text-zinc-500">
+          {mentioned.length > 0
+            ? `Will notify ${mentioned.length} ${mentioned.length === 1 ? 'person' : 'people'}`
+            : mentionCandidates.length > 0
+              ? 'Type @ to mention someone'
+              : ''}
+        </span>
         <Button type="submit" size="sm" pending={pending} disabled={!body.trim()}>
           Send
         </Button>
       </div>
     </form>
+  );
+}
+
+function CommentBody({ comment }: { comment: Comment }) {
+  return (
+    <p className="whitespace-pre-wrap text-sm text-zinc-700">
+      {splitMentions(comment.body, comment.mentions).map((segment, index) =>
+        segment.kind === 'mention' ? (
+          <span key={index} className="rounded bg-blue-50 px-0.5 font-medium text-blue-700">
+            {segment.text}
+          </span>
+        ) : (
+          <Fragment key={index}>{segment.text}</Fragment>
+        ),
+      )}
+    </p>
   );
 }
 
@@ -106,12 +189,7 @@ function CommentItem({ comment, canDelete, onDelete }: { comment: Comment; canDe
           {formatDateTime(comment.createdAt)}
         </time>
       </div>
-      <p className={comment.deleted ? 'text-sm italic text-zinc-400' : 'whitespace-pre-wrap text-sm text-zinc-700'}>
-        {comment.deleted ? 'Comment deleted' : comment.body}
-      </p>
-      {comment.mentions.length > 0 && (
-        <p className="text-xs text-zinc-500">Mentioned: {comment.mentions.map((m) => `@${m.name}`).join(', ')}</p>
-      )}
+      {comment.deleted ? <p className="text-sm italic text-zinc-400">Comment deleted</p> : <CommentBody comment={comment} />}
       {canDelete && !comment.deleted && (
         <button type="button" className="self-start text-xs text-zinc-500 hover:text-red-600" onClick={onDelete}>
           Delete
