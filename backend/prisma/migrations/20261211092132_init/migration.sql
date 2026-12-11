@@ -104,6 +104,7 @@ CREATE TABLE "documents" (
     "title" VARCHAR(500) NOT NULL DEFAULT '',
     "icon" VARCHAR(64),
     "content_text" TEXT NOT NULL DEFAULT '',
+    "content_blocks" JSONB NOT NULL DEFAULT '[]',
     "content_version" INTEGER NOT NULL DEFAULT 0,
     "created_by_id" UUID,
     "last_edited_by_id" UUID,
@@ -597,40 +598,27 @@ ALTER TABLE "payments" ADD CONSTRAINT "payments_subscription_id_fkey" FOREIGN KE
 -- AddForeignKey
 ALTER TABLE "payments" ADD CONSTRAINT "payments_billing_event_id_fkey" FOREIGN KEY ("billing_event_id") REFERENCES "billing_events"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
--- ============================================================================
--- Hand-written part: constraints Prisma cannot express in schema.prisma.
--- Prisma does not manage CHECK constraints / triggers, so later migrations keep them.
--- ============================================================================
-
--- users
 ALTER TABLE "users"
   ADD CONSTRAINT "users_email_lowercase_chk" CHECK ("email" = lower("email")),
   ADD CONSTRAINT "users_name_not_blank_chk" CHECK (length(btrim("name")) > 0);
 
--- refresh_tokens
 ALTER TABLE "refresh_tokens"
   ADD CONSTRAINT "refresh_tokens_expiry_chk" CHECK ("expires_at" > "created_at");
 
--- workspaces
 ALTER TABLE "workspaces"
   ADD CONSTRAINT "workspaces_name_not_blank_chk" CHECK (length(btrim("name")) > 0),
   ADD CONSTRAINT "workspaces_storage_used_non_negative_chk" CHECK ("storage_used_bytes" >= 0);
 
--- workspace_invitations: ownership is never granted by invitation
 ALTER TABLE "workspace_invitations"
   ADD CONSTRAINT "workspace_invitations_role_not_owner_chk" CHECK ("role" <> 'OWNER'),
   ADD CONSTRAINT "workspace_invitations_email_lowercase_chk" CHECK ("email" = lower("email")),
   ADD CONSTRAINT "workspace_invitations_expiry_chk" CHECK ("expires_at" > "created_at");
 
--- documents
 ALTER TABLE "documents"
   ADD CONSTRAINT "documents_not_own_parent_chk" CHECK ("parent_id" IS NULL OR "parent_id" <> "id"),
   ADD CONSTRAINT "documents_content_version_non_negative_chk" CHECK ("content_version" >= 0),
   ADD CONSTRAINT "documents_position_finite_chk" CHECK ("position" NOT IN ('NaN', 'Infinity', '-Infinity'));
 
--- documents: no cycles in the page tree (A -> B -> A).
--- Concurrent moves in one workspace are serialised by the application with
--- pg_advisory_xact_lock(workspace), so this check sees a consistent tree.
 CREATE FUNCTION "documents_prevent_tree_cycle"() RETURNS trigger
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -656,58 +644,46 @@ CREATE TRIGGER "documents_prevent_tree_cycle_trg"
   WHEN (NEW."parent_id" IS DISTINCT FROM OLD."parent_id")
   EXECUTE FUNCTION "documents_prevent_tree_cycle"();
 
--- document_snapshots
 ALTER TABLE "document_snapshots"
   ADD CONSTRAINT "document_snapshots_content_version_non_negative_chk" CHECK ("content_version" >= 0);
 
--- document_share_links: link access is view-only or edit
 ALTER TABLE "document_share_links"
   ADD CONSTRAINT "document_share_links_level_chk" CHECK ("level" IN ('VIEW', 'EDIT')),
   ADD CONSTRAINT "document_share_links_expiry_chk" CHECK ("expires_at" IS NULL OR "expires_at" > "created_at");
 
--- document_publications: URL-safe slug
 ALTER TABLE "document_publications"
   ADD CONSTRAINT "document_publications_slug_format_chk" CHECK ("slug" ~ '^[a-z0-9]+(-[a-z0-9]+)*$'),
   ADD CONSTRAINT "document_publications_revalidated_version_non_negative_chk" CHECK ("revalidated_version" >= 0);
 
--- document_search_index
 ALTER TABLE "document_search_index"
   ADD CONSTRAINT "document_search_index_indexed_version_non_negative_chk" CHECK ("indexed_version" >= 0);
 
--- comments
 ALTER TABLE "comments"
   ADD CONSTRAINT "comments_body_length_chk" CHECK (length(btrim("body")) BETWEEN 1 AND 10000);
 
--- comment_threads
 ALTER TABLE "comment_threads"
-  -- resolver may become NULL after user deletion (SET NULL), the timestamp stays
   ADD CONSTRAINT "comment_threads_resolution_chk" CHECK ("resolved_by_id" IS NULL OR "resolved_at" IS NOT NULL);
 
--- attachments
 ALTER TABLE "attachments"
   ADD CONSTRAINT "attachments_size_positive_chk" CHECK ("size_bytes" > 0),
   ADD CONSTRAINT "attachments_uploaded_at_chk" CHECK (("status" = 'UPLOADED') = ("uploaded_at" IS NOT NULL));
 
--- subscriptions
 ALTER TABLE "subscriptions"
   ADD CONSTRAINT "subscriptions_period_chk" CHECK (
     "current_period_start" IS NULL OR "current_period_end" IS NULL
     OR "current_period_end" > "current_period_start"
   );
 
--- checkout_sessions
 ALTER TABLE "checkout_sessions"
   ADD CONSTRAINT "checkout_sessions_amount_non_negative_chk" CHECK ("amount_cents" >= 0),
   ADD CONSTRAINT "checkout_sessions_currency_chk" CHECK ("currency" ~ '^[A-Z]{3}$'),
   ADD CONSTRAINT "checkout_sessions_completed_chk" CHECK (("status" = 'COMPLETED') = ("completed_at" IS NOT NULL));
 
--- billing_events
 ALTER TABLE "billing_events"
   ADD CONSTRAINT "billing_events_delivery_count_chk" CHECK ("delivery_count" >= 1),
   ADD CONSTRAINT "billing_events_attempts_chk" CHECK ("attempts" >= 0),
   ADD CONSTRAINT "billing_events_processed_chk" CHECK (("status" = 'PROCESSED') = ("processed_at" IS NOT NULL));
 
--- payments
 ALTER TABLE "payments"
   ADD CONSTRAINT "payments_amount_non_negative_chk" CHECK ("amount_cents" >= 0),
   ADD CONSTRAINT "payments_currency_chk" CHECK ("currency" ~ '^[A-Z]{3}$');
