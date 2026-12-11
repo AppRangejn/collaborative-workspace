@@ -4,7 +4,7 @@ import type { ConfigType } from '@nestjs/config';
 import { Queue } from 'bullmq';
 import { ClsService } from 'nestjs-cls';
 import { frontendConfig } from '../../config/index.js';
-import { AppException, ErrorCode, NotFoundAppException } from '../../common/exceptions/index.js';
+import { AppException, ErrorCode, ForbiddenAppException, NotFoundAppException } from '../../common/exceptions/index.js';
 import { generateOpaqueToken, sha256Hex } from '../../common/utils/crypto.util.js';
 import { normalizeEmail } from '../../common/utils/normalize.util.js';
 import { INVITATION_TTL_MS, JOBS, QUEUES } from '../../constants/index.js';
@@ -15,6 +15,7 @@ import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import type { WorkspaceInvitationJob } from '../notifications/jobs/notification-jobs.js';
 import { WorkspaceAccessService } from './access/workspace-access.service.js';
+import { canInviteWithRole } from './access/workspace-roles.js';
 import { CreateInvitationDto, InvitationDto } from './dto/invitation.dto.js';
 import { WorkspaceDto } from './dto/workspace.dto.js';
 import { WorkspacesService } from './workspaces.service.js';
@@ -56,7 +57,10 @@ export class InvitationsService {
   ) {}
 
   async create(actorId: string, workspaceId: string, dto: CreateInvitationDto): Promise<InvitationDto> {
-    await this.access.requireRole(actorId, workspaceId, WorkspaceRole.ADMIN);
+    const actorRole = await this.access.requireRole(actorId, workspaceId, WorkspaceRole.ADMIN);
+    if (!canInviteWithRole(actorRole, dto.role)) {
+      throw new ForbiddenAppException('Your role cannot invite members with this role');
+    }
     const email = normalizeEmail(dto.email);
 
     const existingMember = await this.prisma.workspaceMember.findFirst({

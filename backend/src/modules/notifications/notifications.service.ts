@@ -8,6 +8,13 @@ function withCurrentTitle(payload: Record<string, unknown>, title: string | unde
   return { ...payload, documentTitle: title || 'Untitled' };
 }
 
+function visibleTitle(
+  document: { title: string; deletedAt: Date | null; shares: unknown[]; workspace: { members: unknown[] } } | null,
+): string | undefined {
+  if (!document || document.deletedAt) return undefined;
+  return document.shares.length > 0 || document.workspace.members.length > 0 ? document.title : undefined;
+}
+
 @Injectable()
 export class NotificationsService {
   constructor(private readonly prisma: PrismaService) {}
@@ -19,7 +26,17 @@ export class NotificationsService {
         ...(query.unreadOnly && { readAt: null }),
         ...(query.before && { createdAt: { lt: new Date(query.before) } }),
       },
-      include: { actor: { select: { id: true, name: true } }, document: { select: { title: true } } },
+      include: {
+        actor: { select: { id: true, name: true } },
+        document: {
+          select: {
+            title: true,
+            deletedAt: true,
+            shares: { where: { userId }, select: { userId: true } },
+            workspace: { select: { members: { where: { userId }, select: { userId: true } } } },
+          },
+        },
+      },
       orderBy: { createdAt: 'desc' },
       take: query.limit ?? 30,
     });
@@ -29,7 +46,7 @@ export class NotificationsService {
       workspaceId: n.workspaceId,
       documentId: n.documentId,
       actor: n.actor,
-      payload: withCurrentTitle((n.payload ?? {}) as Record<string, unknown>, n.document?.title),
+      payload: withCurrentTitle((n.payload ?? {}) as Record<string, unknown>, visibleTitle(n.document)),
       readAt: n.readAt?.toISOString() ?? null,
       createdAt: n.createdAt.toISOString(),
     }));

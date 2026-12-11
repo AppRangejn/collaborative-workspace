@@ -127,6 +127,20 @@ export class BillingEventsService {
   ): Promise<void> {
     const session = await tx.checkoutSession.findUnique({ where: { externalId: object.id } });
     if (!session) throw new Error(`Unknown checkout session ${object.id}`);
+    const claimed = await tx.checkoutSession.updateMany({
+      where: { id: session.id, status: { not: CheckoutSessionStatus.COMPLETED } },
+      data: { status: CheckoutSessionStatus.COMPLETED, completedAt: new Date() },
+    });
+    if (claimed.count === 0) {
+      this.logger.warn({
+        event: 'billing.checkout_already_completed',
+        workspaceId: session.workspaceId,
+        sessionId: object.id,
+        paymentId: object.payment_intent,
+        correlationId,
+      });
+      return;
+    }
     const subscription = await tx.subscription.findUniqueOrThrow({ where: { workspaceId: session.workspaceId } });
 
     const payment = await tx.payment.createMany({
@@ -149,11 +163,6 @@ export class BillingEventsService {
       this.logger.warn({ event: 'billing.payment_already_recorded', paymentId: object.payment_intent, correlationId });
       return;
     }
-
-    await tx.checkoutSession.updateMany({
-      where: { id: session.id, status: CheckoutSessionStatus.OPEN },
-      data: { status: CheckoutSessionStatus.COMPLETED, completedAt: new Date() },
-    });
 
     const now = new Date();
     await tx.subscription.update({

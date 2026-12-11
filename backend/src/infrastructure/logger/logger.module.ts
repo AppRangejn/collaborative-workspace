@@ -4,6 +4,7 @@ import { ClsModule } from 'nestjs-cls';
 import { LoggerModule as PinoLoggerModule } from 'nestjs-pino';
 import { resolveCorrelationId } from '../../common/utils/correlation-id.util.js';
 import { appConfig } from '../../config/index.js';
+import { SHARE_TOKEN_HEADER } from '../../constants/index.js';
 
 @Module({
   imports: [
@@ -26,6 +27,7 @@ import { appConfig } from '../../config/index.js';
             paths: [
               'req.headers.authorization',
               'req.headers.cookie',
+              `req.headers["${SHARE_TOKEN_HEADER}"]`,
               'res.headers["set-cookie"]',
             ],
             remove: true,

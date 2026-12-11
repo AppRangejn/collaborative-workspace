@@ -15,6 +15,12 @@ export function canManageWorkspace(role: WorkspaceRole | null | undefined): bool
   return hasWorkspaceRole(role, WorkspaceRole.ADMIN);
 }
 
+export function canInviteWithRole(actor: WorkspaceRole, role: WorkspaceRole): boolean {
+  if (role === WorkspaceRole.OWNER) return false;
+  if (actor === WorkspaceRole.OWNER) return true;
+  return actor === WorkspaceRole.ADMIN && role !== WorkspaceRole.ADMIN;
+}
+
 export function canAssignRole(actor: WorkspaceRole, target: WorkspaceRole, newRole: WorkspaceRole): boolean {
   if (newRole === WorkspaceRole.OWNER || target === WorkspaceRole.OWNER) return false;
   if (actor === WorkspaceRole.OWNER) return true;
