@@ -1,18 +1,14 @@
 name: collab-docs
 
-# All values come from the root .env (or `--env-file .env.staging`).
-# Only in-network hostnames are set here: they differ from the localhost URLs
-# that the same .env uses for running the backend outside Docker.
-
 x-backend-env: &backend-env
   APP_ENV: ${APP_ENV:?set APP_ENV in .env (cp .env.example .env)}
   API_PORT: ${API_PORT:?}
   COLLAB_PORT: ${COLLAB_PORT:?}
   LOG_LEVEL: ${LOG_LEVEL:?}
-  # containers ship production deps only: always structured JSON logs
   LOG_PRETTY: 'false'
   CORS_ORIGINS: ${CORS_ORIGINS:?}
   SWAGGER_ENABLED: ${SWAGGER_ENABLED:?}
+  TRUST_PROXY: ${TRUST_PROXY:?}
   DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}?schema=public
   REDIS_URL: redis://redis:6379
   JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?}
@@ -26,6 +22,7 @@ x-backend-env: &backend-env
   S3_SECRET_KEY: ${S3_SECRET_KEY:?}
   S3_BUCKET: ${S3_BUCKET:?}
   FRONTEND_URL: ${FRONTEND_URL:?}
+  FRONTEND_INTERNAL_URL: http://web:3000
   FRONTEND_REVALIDATE_SECRET: ${FRONTEND_REVALIDATE_SECRET:?}
   BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:?}
   COLLAB_PERSIST_DEBOUNCE_MS: ${COLLAB_PERSIST_DEBOUNCE_MS:?}
@@ -49,7 +46,6 @@ services:
 
   redis:
     image: redis:7-alpine
-    # noeviction: BullMQ must never lose jobs to memory eviction
     command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
     ports: ['${REDIS_HOST_PORT:?}:6379']
     volumes: [redis-data:/data]
@@ -68,7 +64,6 @@ services:
     ports: ['${MINIO_HOST_PORT:?}:9000', '${MINIO_CONSOLE_HOST_PORT:?}:9001']
     volumes: [minio-data:/data]
 
-  # one-shot: applies Prisma migrations before the app starts
   migrate:
     build:
       context: ./backend
@@ -103,6 +98,23 @@ services:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    environment:
+      APP_ENV: ${APP_ENV:?}
+      API_INTERNAL_URL: http://api:${API_PORT:?}
+      COLLAB_PUBLIC_URL: ${COLLAB_PUBLIC_URL:?}
+      FRONTEND_URL: ${FRONTEND_URL:?}
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?}
+      FRONTEND_REVALIDATE_SECRET: ${FRONTEND_REVALIDATE_SECRET:?}
+    ports: ['${FRONTEND_HOST_PORT:?}:3000']
+    depends_on:
+      api: { condition: service_started }
+      collab: { condition: service_started }
     restart: unless-stopped
 
 volumes:

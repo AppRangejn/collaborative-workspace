@@ -29,6 +29,7 @@ jobs:
       - run: npm run lint
       - run: npm run typecheck
       - run: npm test
+      - run: npm run build
 
   e2e:
     name: E2E tests
@@ -61,7 +62,6 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
-      # test profile reads the root .env.test (APP_ENV=test from the job env wins over the file)
       - run: cp ../.env.example ../.env.test
       - run: npx prisma migrate deploy
       - run: npm run test:e2e
