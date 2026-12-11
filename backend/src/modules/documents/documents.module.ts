@@ -5,6 +5,8 @@ import { PlanLimitsModule } from '../billing/plan-limits/plan-limits.module.js';
 import { CollabPersistenceModule } from '../collab-gateway/persistence/collab-persistence.module.js';
 import { WorkspaceAccessModule } from '../workspaces/access/workspace-access.module.js';
 import { DocumentAccessModule } from './access/document-access.module.js';
+import { AttachmentsCleanupProcessor } from './attachments-cleanup.processor.js';
+import { AttachmentsCleanupService } from './attachments-cleanup.service.js';
 import { AttachmentsController } from './attachments.controller.js';
 import { AttachmentsService } from './attachments.service.js';
 import { DocumentsController } from './documents.controller.js';
@@ -22,9 +24,17 @@ import { VersionsController } from './versions.controller.js';
     WorkspaceAccessModule,
     PlanLimitsModule,
     CollabPersistenceModule,
-    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }, { name: QUEUES.PAGE_REVALIDATION }),
+    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }, { name: QUEUES.PAGE_REVALIDATION }, { name: QUEUES.STORAGE_CLEANUP }),
   ],
   controllers: [DocumentsController, SharingController, PublicPagesController, AttachmentsController, VersionsController],
-  providers: [DocumentsService, SharingService, PublicationService, AttachmentsService, PageRevalidationProcessor],
+  providers: [
+    DocumentsService,
+    SharingService,
+    PublicationService,
+    AttachmentsService,
+    AttachmentsCleanupService,
+    AttachmentsCleanupProcessor,
+    PageRevalidationProcessor,
+  ],
 })
 export class DocumentsModule {}

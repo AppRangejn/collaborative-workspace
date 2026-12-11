@@ -181,6 +181,16 @@ export class BillingEventsService {
   private async applySubscriptionDeleted(tx: Tx, object: SubscriptionDeletedObject, correlationId?: string): Promise<void> {
     const subscription = await tx.subscription.findUnique({ where: { workspaceId: object.metadata.workspaceId } });
     if (!subscription || subscription.plan === PlanCode.FREE) return;
+    if (subscription.externalSubscriptionId !== object.id) {
+      this.logger.warn({
+        event: 'billing.stale_subscription_event_ignored',
+        workspaceId: subscription.workspaceId,
+        eventSubscriptionId: object.id,
+        currentSubscriptionId: subscription.externalSubscriptionId,
+        correlationId,
+      });
+      return;
+    }
     await tx.subscription.update({
       where: { id: subscription.id },
       data: {

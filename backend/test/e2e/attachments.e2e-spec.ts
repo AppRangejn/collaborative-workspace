@@ -1,4 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import * as Y from 'yjs';
+import { AttachmentsCleanupService } from '../../src/modules/documents/attachments-cleanup.service.js';
+import { connectCollab, type CollabClient } from './support/collab-client.js';
 import { addMember, createDocument, createWorkspace, type DocumentBody } from './support/fixtures.js';
 import type { ApiError } from './support/http-client.js';
 import { startTestStack, type TestStack } from './support/test-app.js';
@@ -27,6 +30,25 @@ describe('image attachments through MinIO presigned URLs', () => {
   let workspaceId: string;
   let document: DocumentBody;
   let upload: UploadBody;
+  const clients: CollabClient[] = [];
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const MINUTE_MS = 60 * 1000;
+
+  const uploadImage = async (): Promise<string> => {
+    const created = await owner.http.post<UploadBody>(`/documents/${document.id}/attachments`, {
+      fileName: 'pixel.png',
+      mimeType: 'image/png',
+      sizeBytes: PNG.length,
+    });
+    expect(created.status).toBe(201);
+    const stored = await fetch(created.body.uploadUrl, { method: 'PUT', headers: created.body.uploadHeaders, body: PNG });
+    expect(stored.status).toBe(200);
+    expect((await owner.http.post(`/attachments/${created.body.attachment.id}/complete`)).status).toBe(200);
+    return created.body.attachment.id;
+  };
+
+  const storageBytes = async (): Promise<number> =>
+    (await owner.http.get<OverviewBody>(`/workspaces/${workspaceId}/billing`)).body.usage.storageBytes;
 
   beforeAll(async () => {
     stack = await startTestStack();
@@ -42,6 +64,7 @@ describe('image attachments through MinIO presigned URLs', () => {
   });
 
   afterAll(async () => {
+    for (const client of clients) client.destroy();
     await stack.close();
   });
 
@@ -104,5 +127,46 @@ describe('image attachments through MinIO presigned URLs', () => {
 
     const outsider = await registerUser(stack.http, 'Outsider');
     expect((await outsider.http.get<ApiError>(`/attachments/${upload.attachment.id}/url`)).status).toBe(404);
+  });
+
+  it('the storage cleanup frees files no page or version refers to, and keeps referenced ones', async () => {
+    const referenced = await uploadImage();
+    const editor = connectCollab(stack.collabUrl, document.id, owner.token);
+    clients.push(editor);
+    await editor.synced();
+    const image = new Y.XmlElement('image');
+    image.setAttribute('blockId', 'img1');
+    image.setAttribute('attachmentId', referenced);
+    image.setAttribute('alt', 'pixel');
+    const fragment = editor.doc.getXmlFragment('content');
+    fragment.insert(fragment.length, [image]);
+    await waitFor(async () => {
+      const page = await owner.http.get<{ contentVersion: number }>(`/documents/${document.id}`);
+      return page.body.contentVersion > document.contentVersion;
+    }, { message: 'the image block to be persisted' });
+    expect(await storageBytes()).toBe(PNG.length * 2);
+
+    const cleanup = stack.api.get(AttachmentsCleanupService);
+    const result = await cleanup.run(Date.now() + DAY_MS + MINUTE_MS);
+    expect(result.removedAttachments).toBe(1);
+    expect(result.freedBytes).toBe(PNG.length);
+    expect(await storageBytes()).toBe(PNG.length);
+    expect((await owner.http.get<ApiError>(`/attachments/${upload.attachment.id}/url`)).status).toBe(404);
+    expect((await owner.http.get(`/attachments/${referenced}/url`)).status).toBe(200);
+  });
+
+  it('unfinished uploads reserve plan storage until they expire and are cleaned up', async () => {
+    const tenMb = 10 * 1024 * 1024;
+    const reserve = () =>
+      owner.http.post<ApiError>(`/documents/${document.id}/attachments`, { fileName: 'big.png', mimeType: 'image/png', sizeBytes: tenMb });
+    const statuses: number[] = [];
+    for (let i = 0; i < 10; i++) statuses.push((await reserve()).status);
+    expect(statuses.slice(0, 9).every((status) => status === 201)).toBe(true);
+    const over = statuses[9] === 403 ? statuses[9] : (await reserve()).status;
+    expect(over).toBe(403);
+
+    const result = await stack.api.get(AttachmentsCleanupService).run(Date.now() + 16 * MINUTE_MS);
+    expect(result.expiredUploads).toBeGreaterThanOrEqual(9);
+    expect((await reserve()).status).toBe(201);
   });
 });

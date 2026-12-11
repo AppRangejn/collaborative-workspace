@@ -1,8 +1,11 @@
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3';
@@ -13,8 +16,8 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { storageConfig } from '../../config/index.js';
 import { PRESIGNED_URL_TTL_SECONDS, S3_CLIENT, S3_PRESIGN_CLIENT } from '../../constants/index.js';
 
-const ENSURE_BUCKET_ATTEMPTS = 5;
-const ENSURE_BUCKET_DELAY_MS = 2_000;
+const ENSURE_BUCKET_INITIAL_DELAY_MS = 1_000;
+const ENSURE_BUCKET_MAX_DELAY_MS = 15_000;
 
 export interface StoredObject {
   sizeBytes: number;
@@ -40,9 +43,11 @@ export class StorageService implements OnApplicationBootstrap {
   }
 
   private async prepareBucket(): Promise<void> {
-    for (let attempt = 1; attempt <= ENSURE_BUCKET_ATTEMPTS; attempt++) {
+    let delay = ENSURE_BUCKET_INITIAL_DELAY_MS;
+    for (let attempt = 1; ; attempt++) {
       try {
         await this.ensureBucket();
+        if (attempt > 1) this.logger.log({ event: 'storage.bucket_ready', bucket: this.bucket, attempt });
         return;
       } catch (error) {
         this.logger.warn({
@@ -51,10 +56,31 @@ export class StorageService implements OnApplicationBootstrap {
           attempt,
           error: error instanceof Error ? error.message : String(error),
         });
-        if (attempt < ENSURE_BUCKET_ATTEMPTS) await sleep(ENSURE_BUCKET_DELAY_MS);
+        await sleep(delay);
+        delay = Math.min(delay * 2, ENSURE_BUCKET_MAX_DELAY_MS);
       }
     }
-    this.logger.error({ event: 'storage.unavailable', bucket: this.bucket });
+  }
+
+  async deleteObject(key: string): Promise<void> {
+    await this.client.send(new DeleteObjectCommand({ Bucket: this.bucket, Key: key }));
+  }
+
+  async deletePrefix(prefix: string): Promise<number> {
+    let deleted = 0;
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix, ContinuationToken: token }),
+      );
+      const keys = (page.Contents ?? []).flatMap((item) => (item.Key ? [{ Key: item.Key }] : []));
+      if (keys.length > 0) {
+        await this.client.send(new DeleteObjectsCommand({ Bucket: this.bucket, Delete: { Objects: keys, Quiet: true } }));
+        deleted += keys.length;
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return deleted;
   }
 
   async ping(): Promise<void> {

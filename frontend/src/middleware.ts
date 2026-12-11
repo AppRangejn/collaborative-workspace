@@ -21,6 +21,12 @@ function withCookieHeader(request: NextRequest, overrides: Record<string, string
   return headers;
 }
 
+function continueWithCorrelation(request: NextRequest, correlationId: string): NextResponse {
+  const headers = new Headers(request.headers);
+  headers.set(CORRELATION_HEADER, correlationId);
+  return NextResponse.next({ request: { headers } });
+}
+
 function loginRedirect(request: NextRequest): NextResponse {
   const { pathname, search } = request.nextUrl;
   if (pathname.startsWith('/api/')) {
@@ -49,32 +55,24 @@ export async function middleware(request: NextRequest): Promise<NextResponse> {
     if (!isValidPublicPagePath(pathname)) {
       return NextResponse.rewrite(new URL('/_not-found', request.url), { status: 404 });
     }
-    const headers = new Headers(request.headers);
-    headers.set(CORRELATION_HEADER, correlationId);
-    return NextResponse.next({ request: { headers } });
+    return continueWithCorrelation(request, correlationId);
   }
 
   if (isGuestOnlyPath(pathname)) {
     if (claims) return NextResponse.redirect(new URL(safeNextPath(request.nextUrl.searchParams.get('next')), request.url));
-    const headers = new Headers(request.headers);
-    headers.set(CORRELATION_HEADER, correlationId);
-    return NextResponse.next({ request: { headers } });
+    return continueWithCorrelation(request, correlationId);
   }
 
-  if (fresh) {
-    const headers = new Headers(request.headers);
-    headers.set(CORRELATION_HEADER, correlationId);
-    return NextResponse.next({ request: { headers } });
-  }
+  if (fresh) return continueWithCorrelation(request, correlationId);
 
-  if (!refreshToken) return claims ? NextResponse.next() : loginRedirect(request);
+  if (!refreshToken) return claims ? continueWithCorrelation(request, correlationId) : loginRedirect(request);
 
   const tokens = await refreshSession(process.env.API_INTERNAL_URL ?? '', refreshToken, {
     correlationId,
     userAgent: request.headers.get('user-agent'),
     forwardedFor: request.headers.get('x-forwarded-for'),
   });
-  if (!tokens) return claims ? NextResponse.next() : loginRedirect(request);
+  if (!tokens) return claims ? continueWithCorrelation(request, correlationId) : loginRedirect(request);
 
   const headers = withCookieHeader(request, {
     [ACCESS_COOKIE]: tokens.accessToken,

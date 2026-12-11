@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto';
 import {
   COLLAB_CHANNEL,
   COLLAB_FLUSH_TIMEOUT_MS,
-  COLLAB_LIVE_DOCS_KEY,
+  COLLAB_LIVE_TTL_SECONDS,
+  collabLiveKey,
   REDIS_CLIENT,
   REDIS_SUBSCRIBER,
 } from '../../../constants/index.js';
@@ -48,24 +49,32 @@ export class CollabBusService implements OnModuleInit, OnModuleDestroy {
     await this.redis.publish(COLLAB_CHANNEL, JSON.stringify(event));
   }
 
-  async isLive(documentId: string): Promise<boolean> {
-    return (await this.redis.sismember(COLLAB_LIVE_DOCS_KEY, documentId)) === 1;
+  async liveInstances(documentId: string): Promise<number> {
+    return this.redis.scard(collabLiveKey(documentId));
   }
 
   async markLive(documentId: string, live: boolean): Promise<void> {
-    if (live) await this.redis.sadd(COLLAB_LIVE_DOCS_KEY, documentId);
-    else await this.redis.srem(COLLAB_LIVE_DOCS_KEY, documentId);
+    const key = collabLiveKey(documentId);
+    if (live) {
+      await this.redis.multi().sadd(key, this.instanceId).expire(key, COLLAB_LIVE_TTL_SECONDS).exec();
+    } else {
+      await this.redis.srem(key, this.instanceId);
+    }
   }
 
   async requestFlush(documentId: string): Promise<boolean> {
-    if (!(await this.isLive(documentId))) return true;
+    const expected = await this.liveInstances(documentId);
+    if (expected === 0) return true;
     const requestId = randomUUID();
     const done = new Promise<boolean>((resolve) => {
+      let remaining = expected;
       const timer = setTimeout(() => {
         this.pendingFlushes.delete(requestId);
         resolve(false);
       }, COLLAB_FLUSH_TIMEOUT_MS);
       this.pendingFlushes.set(requestId, () => {
+        remaining -= 1;
+        if (remaining > 0) return;
         clearTimeout(timer);
         this.pendingFlushes.delete(requestId);
         resolve(true);

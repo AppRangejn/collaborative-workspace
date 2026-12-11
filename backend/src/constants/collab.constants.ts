@@ -6,7 +6,8 @@ export const YDOC_FIELDS = {
 } as const;
 
 export const COLLAB_CHANNEL = 'collab:events';
-export const COLLAB_LIVE_DOCS_KEY = 'collab:live-docs';
+export const collabLiveKey = (documentId: string): string => `collab:live:${documentId}`;
+export const COLLAB_LIVE_TTL_SECONDS = 24 * 60 * 60;
 export const COLLAB_FLUSH_TIMEOUT_MS = 3_000;
 export const COLLAB_PERSIST_MAX_WAIT_MS = 10_000;
 export const COLLAB_SESSION_IDLE_MS = 30_000;

@@ -11,11 +11,11 @@ export interface CollabClient {
   destroy(): void;
 }
 
-export function connectCollab(collabUrl: string, documentId: string, token: string): CollabClient {
+export function connectCollab(collabUrl: string, documentId: string, token: string, shareToken?: string): CollabClient {
   const doc = new Y.Doc();
   const closeCodes: number[] = [];
   const provider = new WebsocketProvider(collabUrl, documentId, doc, {
-    params: { token },
+    params: shareToken ? { token, share: shareToken } : { token },
     WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
     disableBc: true,
     maxBackoffTime: 200,

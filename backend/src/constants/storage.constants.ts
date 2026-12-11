@@ -9,3 +9,8 @@ export const ALLOWED_ATTACHMENT_MIME_TYPES = [
 ] as const;
 
 export type AttachmentMimeType = (typeof ALLOWED_ATTACHMENT_MIME_TYPES)[number];
+
+export const PENDING_UPLOAD_TTL_MS = 15 * 60 * 1000;
+export const UNREFERENCED_ATTACHMENT_GRACE_MS = 24 * 60 * 60 * 1000;
+export const STORAGE_CLEANUP_EVERY_MS = 15 * 60 * 1000;
+export const STORAGE_CLEANUP_PAGE_SIZE = 200;

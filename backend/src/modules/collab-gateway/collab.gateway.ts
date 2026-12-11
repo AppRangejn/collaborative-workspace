@@ -96,6 +96,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
           shareToken: target.shareToken,
           canEdit: access.permissions.canEdit,
           awarenessIds: new Set(),
+          accessExpiresAt: access.linkExpiresAt,
         })
         .catch((error: unknown) => {
           this.logger.error({ event: 'collab.join_failed', documentId: target.documentId, error: String(error) });

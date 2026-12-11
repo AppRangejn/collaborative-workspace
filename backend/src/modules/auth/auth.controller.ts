@@ -6,6 +6,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import { Public } from '../../common/decorators/public.decorator.js';
 import type { AuthUser } from '../../common/types/auth-user.js';
 import { THROTTLE } from '../../constants/index.js';
+import { trackByAccountEmail } from '../../infrastructure/throttler/throttle-trackers.js';
 import { AuthService } from './auth.service.js';
 import { AuthTokensDto } from './dto/auth-tokens.dto.js';
 import { LoginDto } from './dto/login.dto.js';
@@ -33,7 +34,7 @@ export class AuthController {
   }
 
   @Public()
-  @Throttle({ default: THROTTLE.LOGIN })
+  @Throttle({ default: { ...THROTTLE.LOGIN, getTracker: trackByAccountEmail } })
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOkResponse({ type: AuthTokensDto })

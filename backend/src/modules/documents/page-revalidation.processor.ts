@@ -5,6 +5,7 @@ import { Job } from 'bullmq';
 import { frontendConfig } from '../../config/index.js';
 import { QUEUES } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
+import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import type { RevalidatePageJob } from '../collab-gateway/persistence/content-change.notifier.js';
 
 export const REVALIDATE_SECRET_HEADER = 'x-revalidate-secret';
@@ -16,6 +17,7 @@ export class PageRevalidationProcessor extends WorkerHost {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly notifier: ContentChangeNotifier,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
   ) {
     super();
@@ -24,6 +26,7 @@ export class PageRevalidationProcessor extends WorkerHost {
   async process(job: Job<RevalidatePageJob>): Promise<void> {
     const { documentId, slug, correlationId } = job.data;
     const document = await this.prisma.document.findUnique({ where: { id: documentId }, select: { contentVersion: true } });
+    await this.notifier.invalidatePublicPage(slug);
 
     const response = await fetch(`${this.frontend.internalUrl}/api/revalidate`, {
       method: 'POST',

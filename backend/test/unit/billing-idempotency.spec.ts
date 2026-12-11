@@ -69,6 +69,14 @@ const checkoutEvent = (eventId: string, paymentIntent = 'pi_test_1') =>
     },
   });
 
+const subscriptionDeletedEvent = (eventId: string, subscriptionId: string) =>
+  JSON.stringify({
+    id: eventId,
+    type: PROVIDER_EVENT_TYPES.SUBSCRIPTION_DELETED,
+    created: 1_700_000_100,
+    data: { object: { id: subscriptionId, customer: 'cus_1', metadata: { workspaceId: WORKSPACE_ID } } },
+  });
+
 const deliver = (service: BillingEventsService, payload: string) =>
   service.receive(Buffer.from(payload), signPayload(SECRET, payload));
 
@@ -162,6 +170,22 @@ describe('billing webhook idempotency', () => {
     });
     await expect(ctx.service.process(id)).resolves.toBe('processed');
     expect(ctx.db.billingEvent.rows[0]).toMatchObject({ status: 'PROCESSED', attempts: 2, lastError: null });
+  });
+
+  it('a subscription.deleted event for the current subscription downgrades the workspace to FREE', async () => {
+    await deliver(ctx.service, checkoutEvent('evt_00000020'));
+    await ctx.service.process(ctx.jobs[0]!.data.billingEventId);
+    await deliver(ctx.service, subscriptionDeletedEvent('evt_00000021', 'sub_ext_1'));
+    await expect(ctx.service.process(ctx.jobs[1]!.data.billingEventId)).resolves.toBe('processed');
+    expect(ctx.db.subscription.rows[0]).toMatchObject({ plan: 'FREE', externalSubscriptionId: null });
+  });
+
+  it('a late subscription.deleted event for an older subscription does not downgrade the current plan', async () => {
+    await deliver(ctx.service, checkoutEvent('evt_00000022'));
+    await ctx.service.process(ctx.jobs[0]!.data.billingEventId);
+    await deliver(ctx.service, subscriptionDeletedEvent('evt_00000023', 'sub_ext_old'));
+    await expect(ctx.service.process(ctx.jobs[1]!.data.billingEventId)).resolves.toBe('processed');
+    expect(ctx.db.subscription.rows[0]).toMatchObject({ plan: 'PRO', externalSubscriptionId: 'sub_ext_1' });
   });
 
   it('unknown event types are acknowledged and ignored', async () => {

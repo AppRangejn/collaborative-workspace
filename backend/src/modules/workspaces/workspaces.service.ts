@@ -3,7 +3,9 @@ import { ForbiddenAppException, NotFoundAppException } from '../../common/except
 import { PlanCode, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { toUserDto } from '../auth/dto/user.dto.js';
+import { StorageService } from '../../infrastructure/storage/storage.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
+import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { WorkspaceAccessService } from './access/workspace-access.service.js';
 import { canAssignRole } from './access/workspace-roles.js';
 import { MemberDto, UpdateMemberRoleDto } from './dto/member.dto.js';
@@ -17,6 +19,8 @@ export class WorkspacesService {
     private readonly prisma: PrismaService,
     private readonly access: WorkspaceAccessService,
     private readonly collabBus: CollabBusService,
+    private readonly notifier: ContentChangeNotifier,
+    private readonly storage: StorageService,
   ) {}
 
   async create(userId: string, dto: CreateWorkspaceDto): Promise<WorkspaceDto> {
@@ -75,10 +79,19 @@ export class WorkspacesService {
 
   async remove(userId: string, workspaceId: string): Promise<void> {
     await this.access.requireRole(userId, workspaceId, WorkspaceRole.OWNER);
-    const documents = await this.prisma.document.findMany({ where: { workspaceId }, select: { id: true } });
+    const documents = await this.prisma.document.findMany({
+      where: { workspaceId },
+      select: { id: true, publication: { select: { slug: true } } },
+    });
     await this.prisma.workspace.delete({ where: { id: workspaceId } });
     await this.collabBus.publish({ type: 'documents-deleted', documentIds: documents.map((d) => d.id) });
-    this.logger.log({ event: 'workspace.deleted', workspaceId, userId });
+    const published = documents.flatMap((d) => (d.publication ? [{ documentId: d.id, slug: d.publication.slug }] : []));
+    await Promise.all(published.map((p) => this.notifier.enqueueRevalidation(p.documentId, p.slug, { immediate: true })));
+    const removedFiles = await this.storage.deletePrefix(`${workspaceId}/`).catch((error: unknown) => {
+      this.logger.error({ event: 'storage.workspace_cleanup_failed', workspaceId, error: String(error) });
+      return 0;
+    });
+    this.logger.log({ event: 'workspace.deleted', workspaceId, userId, unpublished: published.length, removedFiles });
   }
 
   async listMembers(userId: string, workspaceId: string): Promise<MemberDto[]> {

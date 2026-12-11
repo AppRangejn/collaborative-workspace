@@ -2,7 +2,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { QUEUES } from '../../constants/index.js';
 import { PlanLimitsModule } from '../billing/plan-limits/plan-limits.module.js';
-import { CollabBusModule } from '../collab-gateway/bus/collab-bus.module.js';
+import { CollabPersistenceModule } from '../collab-gateway/persistence/collab-persistence.module.js';
 import { WorkspaceAccessModule } from './access/workspace-access.module.js';
 import { InvitationsController } from './invitations.controller.js';
 import { InvitationsService } from './invitations.service.js';
@@ -13,7 +13,7 @@ import { WorkspacesService } from './workspaces.service.js';
   imports: [
     WorkspaceAccessModule,
     PlanLimitsModule,
-    CollabBusModule,
+    CollabPersistenceModule,
     BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }),
   ],
   controllers: [WorkspacesController, InvitationsController],

@@ -143,7 +143,7 @@ describe('workspace → document → invited Viewer cannot edit', () => {
 
     const created = await owner.http.post<{ token: string; expiresAt: string }>(`/documents/${document.id}/share-links`, {
       level: 'EDIT',
-      expiresAt: new Date(Date.now() + 1500).toISOString(),
+      expiresAt: new Date(Date.now() + 3000).toISOString(),
     });
     expect(created.status).toBe(201);
     expect(created.body.expiresAt).not.toBeNull();
@@ -154,7 +154,19 @@ describe('workspace → document → invited Viewer cannot edit', () => {
     const linked = outsider.http.withShareToken(created.body.token);
     expect((await linked.get(`/documents/${document.id}`)).status).toBe(200);
 
-    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const live = connectCollab(stack.collabUrl, document.id, outsider.token, created.body.token);
+    clients.push(live);
+    await live.synced();
+    expect(live.provider.wsconnected).toBe(true);
+
+    await waitFor(() => live.closeCodes.includes(4403), { timeoutMs: 5_000, message: 'the open socket to be closed when the link expires' });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(live.provider.wsconnected).toBe(false);
+    appendParagraph(live.doc, 'expired-link', 'written after the link expired');
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(live.provider.wsconnected).toBe(false);
+
+    await new Promise((resolve) => setTimeout(resolve, 500));
     const expired = await outsider.http.post<ApiError>('/share-links/resolve', { token: created.body.token });
     expect(expired.status).toBe(404);
     expect(expired.body.code).toBe('SHARE_LINK_INVALID');

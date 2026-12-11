@@ -6,5 +6,6 @@ export const CACHE_TTL_SECONDS = {
 export const CACHE_KEYS = {
   treeVersion: (workspaceId: string) => `cache:tree-version:${workspaceId}`,
   tree: (workspaceId: string, version: number) => `cache:tree:${workspaceId}:${version}`,
-  publicPage: (slug: string) => `cache:public-page:${slug}`,
+  publicPageVersion: (slug: string) => `cache:public-page-version:${slug}`,
+  publicPage: (slug: string, version: number) => `cache:public-page:${slug}:${version}`,
 } as const;

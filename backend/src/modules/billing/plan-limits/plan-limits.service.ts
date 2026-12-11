@@ -37,11 +37,11 @@ export class PlanLimitsService {
     }
   }
 
-  async assertCanCreateDocument(tx: Tx, workspaceId: string): Promise<void> {
+  async assertCanCreateDocument(tx: Tx, workspaceId: string, count = 1): Promise<void> {
     const plan = await this.lockPlan(tx, workspaceId);
     const { maxDocuments } = PLAN_LIMITS[plan];
     const documents = await tx.document.count({ where: { workspaceId, deletedAt: null } });
-    if (documents >= maxDocuments) {
+    if (documents + count > maxDocuments) {
       throw new PlanLimitExceededException('documents', plan, maxDocuments, documents);
     }
   }

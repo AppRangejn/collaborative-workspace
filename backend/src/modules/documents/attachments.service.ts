@@ -1,6 +1,6 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import { AppException, ErrorCode, NotFoundAppException } from '../../common/exceptions/index.js';
-import { PRESIGNED_URL_TTL_SECONDS } from '../../constants/index.js';
+import { PENDING_UPLOAD_TTL_MS, PRESIGNED_URL_TTL_SECONDS } from '../../constants/index.js';
 import { AttachmentStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { StorageService } from '../../infrastructure/storage/storage.service.js';
@@ -47,7 +47,16 @@ export class AttachmentsService {
   ): Promise<AttachmentUploadDto> {
     const access = await this.access.require({ userId, documentId, shareToken }, 'edit');
     const attachment = await this.prisma.$transaction(async (tx) => {
-      await this.planLimits.assertCanStore(tx, access.workspaceId, dto.sizeBytes);
+      await this.planLimits.lockPlan(tx, access.workspaceId);
+      const reserved = await tx.attachment.aggregate({
+        _sum: { sizeBytes: true },
+        where: {
+          workspaceId: access.workspaceId,
+          status: AttachmentStatus.PENDING,
+          createdAt: { gt: new Date(Date.now() - PENDING_UPLOAD_TTL_MS) },
+        },
+      });
+      await this.planLimits.assertCanStore(tx, access.workspaceId, dto.sizeBytes + Number(reserved._sum.sizeBytes ?? 0));
       const created = await tx.attachment.create({
         data: {
           workspaceId: access.workspaceId,

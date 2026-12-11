@@ -5,6 +5,7 @@ import { frontendConfig } from '../../config/index.js';
 import { NotFoundAppException } from '../../common/exceptions/index.js';
 import { uniqueSlug } from '../../common/utils/slug.util.js';
 import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT } from '../../constants/index.js';
+import { Prisma, type DocumentPublication } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
@@ -13,6 +14,8 @@ import { sanitizeBlocks } from './content/sanitize.js';
 import { summarize } from './content/ydoc-content.js';
 import { PublicationInfoDto } from './dto/document.dto.js';
 import { PublicPageDto } from './dto/public-page.dto.js';
+
+const PUBLISH_SLUG_ATTEMPTS = 3;
 
 @Injectable()
 export class PublicationService {
@@ -35,11 +38,7 @@ export class PublicationService {
       where: { id: documentId },
       select: { title: true, publication: true },
     });
-    const publication =
-      document.publication ??
-      (await this.prisma.documentPublication.create({
-        data: { documentId, slug: uniqueSlug(document.title), publishedById: userId },
-      }));
+    const publication = document.publication ?? (await this.createPublication(documentId, document.title, userId));
 
     await Promise.all([
       this.notifier.enqueueRevalidation(documentId, publication.slug, { immediate: true }),
@@ -56,6 +55,21 @@ export class PublicationService {
     return this.toInfo(publication);
   }
 
+  private async createPublication(documentId: string, title: string, userId: string): Promise<DocumentPublication> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await this.prisma.documentPublication.create({
+          data: { documentId, slug: uniqueSlug(title), publishedById: userId },
+        });
+      } catch (error) {
+        if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') throw error;
+        const existing = await this.prisma.documentPublication.findUnique({ where: { documentId } });
+        if (existing) return existing;
+        if (attempt >= PUBLISH_SLUG_ATTEMPTS) throw error;
+      }
+    }
+  }
+
   async unpublish(userId: string, documentId: string): Promise<void> {
     const access = await this.access.require({ userId, documentId }, 'manage');
     const publication = await this.prisma.documentPublication.findUnique({ where: { documentId } });
@@ -69,7 +83,8 @@ export class PublicationService {
   }
 
   async publicPage(slug: string): Promise<PublicPageDto> {
-    const key = CACHE_KEYS.publicPage(slug);
+    const version = Number((await this.redis.get(CACHE_KEYS.publicPageVersion(slug))) ?? 0);
+    const key = CACHE_KEYS.publicPage(slug, version);
     const cached = await this.redis.get(key);
     if (cached) return JSON.parse(cached) as PublicPageDto;
 

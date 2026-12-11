@@ -3,6 +3,7 @@ export const QUEUES = {
   BILLING_WEBHOOK: 'billing-webhook',
   PAGE_REVALIDATION: 'page-revalidation',
   NOTIFICATIONS: 'notifications',
+  STORAGE_CLEANUP: 'storage-cleanup',
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
@@ -15,6 +16,7 @@ export const JOBS = {
   NOTIFY_COMMENT_REPLY: 'notify-comment-reply',
   NOTIFY_DOCUMENT_SHARED: 'notify-document-shared',
   NOTIFY_WORKSPACE_INVITATION: 'notify-workspace-invitation',
+  CLEANUP_STORAGE: 'cleanup-storage',
 } as const;
 
 export const SEARCH_INDEX_DEBOUNCE_MS = 1_500;

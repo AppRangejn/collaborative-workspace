@@ -31,14 +31,17 @@ export class CrdtStoreService {
   ) {}
 
   async load(documentId: string): Promise<LoadedDocument> {
-    const [state, updates] = await Promise.all([
-      this.prisma.documentState.findUnique({ where: { documentId }, select: { state: true } }),
-      this.prisma.documentUpdate.findMany({
-        where: { documentId },
-        orderBy: { id: 'asc' },
-        select: { update: true },
-      }),
-    ]);
+    const [state, updates] = await this.prisma.$transaction(
+      [
+        this.prisma.documentState.findUnique({ where: { documentId }, select: { state: true } }),
+        this.prisma.documentUpdate.findMany({
+          where: { documentId },
+          orderBy: { id: 'asc' },
+          select: { update: true },
+        }),
+      ],
+      { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead },
+    );
     const doc = docFromState(
       state?.state ?? new Uint8Array(),
       updates.map((u) => u.update),
@@ -87,6 +90,37 @@ export class CrdtStoreService {
 
     if (change.stored) await this.compactIfNeeded(documentId);
     return change;
+  }
+
+  async refreshProjection(documentId: string, content: DocumentContent): Promise<PersistedChange | null> {
+    return this.prisma.$transaction(async (tx) => {
+      const current = await tx.document.findUniqueOrThrow({
+        where: { id: documentId },
+        select: { title: true, contentText: true, contentBlocks: true },
+      });
+      const unchanged =
+        current.title === content.title &&
+        current.contentText === content.text &&
+        JSON.stringify(current.contentBlocks) === JSON.stringify(content.blocks);
+      if (unchanged) return null;
+      const updated = await tx.document.update({
+        where: { id: documentId },
+        data: {
+          title: content.title,
+          contentText: content.text,
+          contentBlocks: content.blocks as unknown as Prisma.InputJsonValue,
+          contentVersion: { increment: 1 },
+        },
+        select: { workspaceId: true, contentVersion: true },
+      });
+      return {
+        documentId,
+        workspaceId: updated.workspaceId,
+        contentVersion: updated.contentVersion,
+        titleChanged: current.title !== content.title,
+        stored: false,
+      };
+    });
   }
 
   async compactIfNeeded(documentId: string): Promise<boolean> {

@@ -4,6 +4,7 @@ import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { AuthUser } from '../../common/types/auth-user.js';
 import { THROTTLE } from '../../constants/index.js';
+import { trackByUser } from '../../infrastructure/throttler/throttle-trackers.js';
 import { PublicationInfoDto } from './dto/document.dto.js';
 import {
   CreateShareLinkDto,
@@ -54,7 +55,7 @@ export class SharingController {
     return this.sharingService.removeShare(user.id, documentId, userId);
   }
 
-  @Throttle({ default: THROTTLE.SHARE_LINK_CREATE })
+  @Throttle({ default: { ...THROTTLE.SHARE_LINK_CREATE, getTracker: trackByUser } })
   @Post('documents/:documentId/share-links')
   @ApiCreatedResponse({ type: CreatedShareLinkDto })
   @ApiTooManyRequestsResponse({ description: 'Too many links created' })
@@ -89,7 +90,7 @@ export class SharingController {
     return this.sharingService.resolveLink(dto.token);
   }
 
-  @Throttle({ default: THROTTLE.SHARE_LINK_CREATE })
+  @Throttle({ default: { ...THROTTLE.SHARE_LINK_CREATE, getTracker: trackByUser } })
   @Post('documents/:documentId/publication')
   @HttpCode(HttpStatus.OK)
   @ApiOkResponse({ type: PublicationInfoDto })

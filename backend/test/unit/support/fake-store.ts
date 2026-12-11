@@ -119,7 +119,7 @@ export class FakeTable {
 export type FakeDatabase<T extends Record<string, FakeTable>> = T & {
   queries: string[];
   $queryRaw(strings: TemplateStringsArray): Promise<unknown[]>;
-  $transaction<R>(fn: (tx: FakeDatabase<T>) => Promise<R>): Promise<R>;
+  $transaction<R>(fn: ((tx: FakeDatabase<T>) => Promise<R>) | Promise<unknown>[], options?: unknown): Promise<R>;
 };
 
 export function fakeDatabase<T extends Record<string, FakeTable>>(tables: T): FakeDatabase<T> {
@@ -131,7 +131,8 @@ export function fakeDatabase<T extends Record<string, FakeTable>>(tables: T): Fa
       queries.push(strings.join('?'));
       return [];
     },
-    $transaction: async <R>(fn: (tx: FakeDatabase<T>) => Promise<R>): Promise<R> => {
+    $transaction: async <R>(fn: ((tx: FakeDatabase<T>) => Promise<R>) | Promise<unknown>[]): Promise<R> => {
+      if (Array.isArray(fn)) return (await Promise.all(fn)) as R;
       const saved = Object.fromEntries(Object.entries(tables).map(([name, table]) => [name, table.snapshot()]));
       try {
         return await fn(client);

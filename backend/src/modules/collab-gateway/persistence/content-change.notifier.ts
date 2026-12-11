@@ -60,8 +60,12 @@ export class ContentChangeNotifier {
     );
   }
 
+  async invalidatePublicPage(slug: string): Promise<void> {
+    await this.redis.incr(CACHE_KEYS.publicPageVersion(slug));
+  }
+
   async enqueueRevalidation(documentId: string, slug: string, options: { immediate?: boolean } = {}): Promise<void> {
-    await this.redis.del(CACHE_KEYS.publicPage(slug));
+    await this.invalidatePublicPage(slug);
     await this.revalidationQueue.add(
       JOBS.REVALIDATE_PUBLIC_PAGE,
       { documentId, slug, correlationId: this.correlationId() },

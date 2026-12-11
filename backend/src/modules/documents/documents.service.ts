@@ -254,13 +254,15 @@ export class DocumentsService {
     if (!access.deleted) return this.get(userId, documentId);
 
     const ids = await this.prisma.$transaction(async (tx) => {
-      await this.planLimits.assertCanCreateDocument(tx, access.workspaceId);
+      await this.planLimits.lockPlan(tx, access.workspaceId);
       await this.lockTree(tx, access.workspaceId);
       const document = await tx.document.findUniqueOrThrow({ where: { id: documentId }, select: { parentId: true } });
       const parentActive = document.parentId
         ? await tx.document.count({ where: { id: document.parentId, deletedAt: null } })
         : 1;
       const subtree = await this.subtreeIds(tx, documentId);
+      const restoring = await tx.document.count({ where: { id: { in: subtree }, deletedAt: { not: null } } });
+      await this.planLimits.assertCanCreateDocument(tx, access.workspaceId, restoring);
       await tx.document.updateMany({ where: { id: { in: subtree } }, data: { deletedAt: null } });
       if (!parentActive) await tx.document.update({ where: { id: documentId }, data: { parentId: null } });
       return subtree;

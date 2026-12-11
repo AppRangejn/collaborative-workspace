@@ -16,6 +16,7 @@ export interface ResolvedDocumentAccess {
   deleted: boolean;
   workspaceRole: WorkspaceRole | null;
   permissions: DocumentPermissions;
+  linkExpiresAt: Date | null;
 }
 
 export interface AccessRequest {
@@ -35,7 +36,7 @@ export class DocumentAccessService {
     });
     if (!document) return null;
 
-    const [membership, share, linkLevel] = await Promise.all([
+    const [membership, share, link] = await Promise.all([
       this.prisma.workspaceMember.findUnique({
         where: { workspaceId_userId: { workspaceId: document.workspaceId, userId: request.userId } },
         select: { role: true },
@@ -44,7 +45,7 @@ export class DocumentAccessService {
         where: { documentId_userId: { documentId: document.id, userId: request.userId } },
         select: { level: true },
       }),
-      this.resolveLinkLevel(document.id, request.shareToken),
+      this.resolveLink(document.id, request.shareToken),
     ]);
 
     const deleted = document.deletedAt !== null;
@@ -52,11 +53,18 @@ export class DocumentAccessService {
     const permissions = resolveDocumentPermissions({
       workspaceRole,
       shareLevel: share?.level ?? null,
-      linkLevel,
+      linkLevel: link?.level ?? null,
       deleted: deleted && !options.includeDeleted,
     });
 
-    return { documentId: document.id, workspaceId: document.workspaceId, deleted, workspaceRole, permissions };
+    return {
+      documentId: document.id,
+      workspaceId: document.workspaceId,
+      deleted,
+      workspaceRole,
+      permissions,
+      linkExpiresAt: link?.expiresAt ?? null,
+    };
   }
 
   async require(
@@ -70,7 +78,10 @@ export class DocumentAccessService {
     return access;
   }
 
-  private async resolveLinkLevel(documentId: string, token: string | undefined): Promise<DocumentAccessLevel | null> {
+  private async resolveLink(
+    documentId: string,
+    token: string | undefined,
+  ): Promise<{ level: DocumentAccessLevel; expiresAt: Date | null } | null> {
     if (!token) return null;
     const link = await this.prisma.documentShareLink.findUnique({
       where: { tokenHash: sha256Hex(token) },
@@ -78,6 +89,6 @@ export class DocumentAccessService {
     });
     if (!link || link.documentId !== documentId || link.revokedAt) return null;
     if (link.expiresAt && link.expiresAt.getTime() <= Date.now()) return null;
-    return link.level;
+    return { level: link.level, expiresAt: link.expiresAt };
   }
 }

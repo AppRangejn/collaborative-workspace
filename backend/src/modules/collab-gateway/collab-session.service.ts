@@ -22,6 +22,9 @@ const MESSAGE_AWARENESS = 1;
 const MESSAGE_QUERY_AWARENESS = 3;
 const REMOTE_ORIGIN = 'remote';
 const OPEN = 1;
+const MAX_TIMER_MS = 2_147_483_647;
+const EXPIRY_GRACE_MS = 50;
+const CLOSE_FLUSH_ATTEMPTS = 3;
 
 export interface CollabConnection {
   socket: WebSocket;
@@ -29,6 +32,8 @@ export interface CollabConnection {
   shareToken?: string;
   canEdit: boolean;
   awarenessIds: Set<number>;
+  accessExpiresAt?: Date | null;
+  accessTimer?: NodeJS.Timeout | null;
 }
 
 interface Session {
@@ -38,6 +43,7 @@ interface Session {
   awareness: awarenessProtocol.Awareness;
   connections: Map<WebSocket, CollabConnection>;
   pending: Uint8Array[];
+  projectionDirty: boolean;
   pendingEditorId: string | null;
   firstPendingAt: number | null;
   flushTimer: NodeJS.Timeout | null;
@@ -69,6 +75,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     this.bus.on('flush-request', (event) => this.onFlushRequest(event));
     this.bus.on('documents-deleted', (event) => this.onDocumentsDeleted(event));
     this.bus.on('access-changed', (event) => this.onAccessChanged(event));
+    this.bus.on('sync-request', (event) => this.onSyncRequest(event));
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -105,6 +112,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       this.leave(session, connection);
       return;
     }
+    this.scheduleAccessCheck(session, connection, connection.accessExpiresAt ?? null);
 
     const encoder = encoding.createEncoder();
     encoding.writeVarUint(encoder, MESSAGE_SYNC);
@@ -155,6 +163,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       awareness,
       connections: new Map(),
       pending: [],
+      projectionDirty: false,
       pendingEditorId: null,
       firstPendingAt: null,
       flushTimer: null,
@@ -172,6 +181,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     this.sessions.set(documentId, session);
     this.metrics.sessions.set(this.sessions.size);
     await this.bus.markLive(documentId, true);
+    await this.bus.publish({
+      type: 'sync-request',
+      documentId,
+      stateVector: Buffer.from(Y.encodeStateVector(doc)).toString('base64'),
+      origin: this.bus.instanceId,
+    });
     this.logger.log({ event: 'collab.session_opened', documentId, replayedUpdates: pendingUpdates });
     return session;
   }
@@ -284,8 +299,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(session.flushTimer);
       session.flushTimer = null;
     }
-    if (session.pending.length === 0) return;
+    if (session.pending.length === 0) {
+      if (session.projectionDirty) await this.refreshProjection(session);
+      return;
+    }
 
+    session.projectionDirty = false;
     const updates = session.pending;
     const editorId = session.pendingEditorId;
     session.pending = [];
@@ -311,6 +330,18 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  private async refreshProjection(session: Session): Promise<void> {
+    session.projectionDirty = false;
+    try {
+      const change = await this.store.refreshProjection(session.documentId, this.store.extract(session.doc));
+      if (change) await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
+    } catch (error) {
+      session.projectionDirty = true;
+      this.logger.error({ event: 'collab.projection_refresh_failed', documentId: session.documentId, error: String(error) });
+      if (!session.closed) session.flushTimer = setTimeout(() => void this.flushSession(session), this.config.persistDebounceMs * 2);
+    }
+  }
+
   private async maybeSnapshot(session: Session): Promise<void> {
     if (Date.now() - session.lastSnapshotAt < this.config.snapshotIntervalMs) return;
     session.lastSnapshotAt = Date.now();
@@ -318,16 +349,33 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   }
 
   private leave(session: Session, connection: CollabConnection): void {
+    this.clearAccessTimer(connection);
     if (!session.connections.delete(connection.socket)) return;
     this.metrics.connections.dec();
     awarenessProtocol.removeAwarenessStates(session.awareness, [...connection.awarenessIds], null);
 
     if (session.connections.size === 0 && !session.closed) {
       void this.flushSession(session);
-      session.idleTimer = setTimeout(() => {
-        if (session.connections.size === 0) void this.closeSession(session, 1000, 'Idle');
-      }, COLLAB_SESSION_IDLE_MS);
+      this.scheduleIdleClose(session);
     }
+  }
+
+  private scheduleIdleClose(session: Session): void {
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    session.idleTimer = setTimeout(() => void this.closeIdle(session), COLLAB_SESSION_IDLE_MS);
+  }
+
+  private async closeIdle(session: Session): Promise<void> {
+    session.idleTimer = null;
+    if (session.closed || session.connections.size > 0) return;
+    await this.flushSession(session);
+    if (session.closed || session.connections.size > 0) return;
+    if (session.pending.length > 0) {
+      this.logger.warn({ event: 'collab.idle_close_postponed', documentId: session.documentId, pendingUpdates: session.pending.length });
+      this.scheduleIdleClose(session);
+      return;
+    }
+    await this.closeSession(session, 1000, 'Idle');
   }
 
   private closeSession(session: Session, code: number, reason: string): Promise<void> {
@@ -340,7 +388,20 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   private async finishClose(session: Session, code: number, reason: string): Promise<void> {
     if (session.idleTimer) clearTimeout(session.idleTimer);
-    await this.flushSession(session).catch(() => undefined);
+    for (let attempt = 1; attempt <= CLOSE_FLUSH_ATTEMPTS; attempt++) {
+      await this.flushSession(session).catch(() => undefined);
+      if (session.pending.length === 0) break;
+      if (attempt < CLOSE_FLUSH_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, this.config.persistDebounceMs));
+    }
+    if (session.flushTimer) clearTimeout(session.flushTimer);
+    if (session.pending.length > 0) {
+      this.logger.error({
+        event: 'collab.unsaved_updates_on_close',
+        documentId: session.documentId,
+        pendingUpdates: session.pending.length,
+        reason,
+      });
+    }
     for (const connection of session.connections.values()) connection.socket.close(code, reason);
     session.connections.clear();
     session.awareness.destroy();
@@ -356,6 +417,25 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     const session = this.sessions.get(event.documentId);
     if (!session || session.closed) return;
     Y.applyUpdate(session.doc, Buffer.from(event.update, 'base64'), REMOTE_ORIGIN);
+    if (event.refreshProjection) {
+      session.projectionDirty = true;
+      this.scheduleFlush(session);
+    }
+  }
+
+  private async onSyncRequest(event: CollabEventOf<'sync-request'>): Promise<void> {
+    if (event.origin === this.bus.instanceId) return;
+    const session = this.sessions.get(event.documentId);
+    if (!session || session.closed) return;
+    const missing = Y.encodeStateAsUpdate(session.doc, Buffer.from(event.stateVector, 'base64'));
+    if (missing.length <= 2) return;
+    await this.bus.publish({
+      type: 'document-update',
+      documentId: event.documentId,
+      update: Buffer.from(missing).toString('base64'),
+      origin: this.bus.instanceId,
+    });
+    this.logger.log({ event: 'collab.sync_answered', documentId: event.documentId, bytes: missing.length });
   }
 
   private async onFlushRequest(event: CollabEventOf<'flush-request'>): Promise<void> {
@@ -380,18 +460,46 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     );
     for (const session of affected) {
       for (const connection of session.connections.values()) {
-        const access = await this.access.resolve({
-          userId: connection.userId,
-          documentId: session.documentId,
-          shareToken: connection.shareToken,
-        });
-        if (!access?.permissions.canView) {
-          connection.socket.close(WS_CLOSE.FORBIDDEN, 'Access revoked');
-        } else if (access.permissions.canEdit !== connection.canEdit) {
-          connection.socket.close(WS_CLOSE.PERMISSIONS_CHANGED, 'Permissions changed');
-        }
+        await this.recheckAccess(session, connection);
       }
     }
+  }
+
+  private async recheckAccess(session: Session, connection: CollabConnection): Promise<void> {
+    const access = await this.access.resolve({
+      userId: connection.userId,
+      documentId: session.documentId,
+      shareToken: connection.shareToken,
+    });
+    if (!session.connections.has(connection.socket)) return;
+    if (!access?.permissions.canView) {
+      this.clearAccessTimer(connection);
+      connection.socket.close(WS_CLOSE.FORBIDDEN, 'Access revoked');
+      this.logger.log({ event: 'collab.access_revoked', documentId: session.documentId, userId: connection.userId });
+    } else if (access.permissions.canEdit !== connection.canEdit) {
+      this.clearAccessTimer(connection);
+      connection.socket.close(WS_CLOSE.PERMISSIONS_CHANGED, 'Permissions changed');
+    } else {
+      this.scheduleAccessCheck(session, connection, access.linkExpiresAt);
+    }
+  }
+
+  private scheduleAccessCheck(session: Session, connection: CollabConnection, expiresAt: Date | null): void {
+    this.clearAccessTimer(connection);
+    connection.accessExpiresAt = expiresAt;
+    if (!connection.shareToken || !expiresAt) return;
+    const delay = Math.min(Math.max(expiresAt.getTime() - Date.now() + EXPIRY_GRACE_MS, 0), MAX_TIMER_MS);
+    connection.accessTimer = setTimeout(() => {
+      connection.accessTimer = null;
+      void this.recheckAccess(session, connection).catch((error: unknown) =>
+        this.logger.warn({ event: 'collab.access_check_failed', documentId: session.documentId, error: String(error) }),
+      );
+    }, delay);
+  }
+
+  private clearAccessTimer(connection: CollabConnection): void {
+    if (connection.accessTimer) clearTimeout(connection.accessTimer);
+    connection.accessTimer = null;
   }
 
   private send(connection: CollabConnection, message: Uint8Array): void {
