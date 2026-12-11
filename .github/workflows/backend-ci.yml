@@ -2,9 +2,9 @@ name: Backend CI
 
 on:
   push:
-    paths: ['backend/**', '.github/workflows/backend-ci.yml']
+    paths: ['backend/**', 'infra/**', 'docker-compose.yml', '.env.example', '.github/workflows/backend-ci.yml']
   pull_request:
-    paths: ['backend/**', '.github/workflows/backend-ci.yml']
+    paths: ['backend/**', 'infra/**', 'docker-compose.yml', '.env.example', '.github/workflows/backend-ci.yml']
 
 concurrency:
   group: backend-ci-${{ github.ref }}
@@ -62,6 +62,16 @@ jobs:
           cache: npm
           cache-dependency-path: backend/package-lock.json
       - run: npm ci
+      - name: Start MinIO
+        working-directory: .
+        run: |
+          docker compose --env-file .env.example build minio
+          docker compose --env-file .env.example up -d minio
+          for attempt in $(seq 1 60); do
+            if curl -fs -o /dev/null http://localhost:9000/minio/health/live; then break; fi
+            if [ "$attempt" = 60 ]; then docker compose --env-file .env.example logs minio; exit 1; fi
+            sleep 1
+          done
       - run: cp ../.env.example ../.env.test
       - run: npx prisma migrate deploy
       - run: npm run test:e2e

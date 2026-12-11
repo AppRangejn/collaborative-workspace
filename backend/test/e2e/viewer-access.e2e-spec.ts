@@ -133,4 +133,31 @@ describe('workspace → document → invited Viewer cannot edit', () => {
     expect(client.provider.wsconnected).toBe(false);
     expect(client.provider.synced).toBe(false);
   });
+
+  it('a share link with an expiry stops working once it expires', async () => {
+    const past = await owner.http.post<ApiError>(`/documents/${document.id}/share-links`, {
+      level: 'VIEW',
+      expiresAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    expect(past.status).toBe(400);
+
+    const created = await owner.http.post<{ token: string; expiresAt: string }>(`/documents/${document.id}/share-links`, {
+      level: 'EDIT',
+      expiresAt: new Date(Date.now() + 1500).toISOString(),
+    });
+    expect(created.status).toBe(201);
+    expect(created.body.expiresAt).not.toBeNull();
+
+    const active = await outsider.http.post<{ documentId: string; level: string }>('/share-links/resolve', { token: created.body.token });
+    expect(active.status).toBe(200);
+    expect(active.body).toMatchObject({ documentId: document.id, level: 'EDIT' });
+    const linked = outsider.http.withShareToken(created.body.token);
+    expect((await linked.get(`/documents/${document.id}`)).status).toBe(200);
+
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    const expired = await outsider.http.post<ApiError>('/share-links/resolve', { token: created.body.token });
+    expect(expired.status).toBe(404);
+    expect(expired.body.code).toBe('SHARE_LINK_INVALID');
+    expect((await linked.get<ApiError>(`/documents/${document.id}`)).status).toBe(404);
+  });
 });

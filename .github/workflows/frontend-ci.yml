@@ -2,9 +2,9 @@ name: Frontend CI
 
 on:
   push:
-    paths: ['frontend/**', 'backend/**', '.env.example', '.github/workflows/frontend-ci.yml']
+    paths: ['frontend/**', 'backend/**', 'infra/**', 'docker-compose.yml', '.env.example', '.github/workflows/frontend-ci.yml']
   pull_request:
-    paths: ['frontend/**', 'backend/**', '.env.example', '.github/workflows/frontend-ci.yml']
+    paths: ['frontend/**', 'backend/**', 'infra/**', 'docker-compose.yml', '.env.example', '.github/workflows/frontend-ci.yml']
 
 concurrency:
   group: frontend-ci-${{ github.ref }}
@@ -63,6 +63,16 @@ jobs:
           cache-dependency-path: |
             backend/package-lock.json
             frontend/package-lock.json
+      - name: Start MinIO
+        working-directory: .
+        run: |
+          docker compose --env-file .env.example build minio
+          docker compose --env-file .env.example up -d minio
+          for attempt in $(seq 1 60); do
+            if curl -fs -o /dev/null http://localhost:9000/minio/health/live; then break; fi
+            if [ "$attempt" = 60 ]; then docker compose --env-file .env.example logs minio; exit 1; fi
+            sleep 1
+          done
       - name: Prepare test environment
         run: |
           cp ../.env.example ../.env.test

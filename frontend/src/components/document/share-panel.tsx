@@ -56,12 +56,27 @@ function CopyField({ value, label }: { value: string; label: string }) {
   );
 }
 
+const LINK_LIFETIMES = [
+  { value: 'never', label: 'No expiry', days: null },
+  { value: '1d', label: 'Expires in 1 day', days: 1 },
+  { value: '7d', label: 'Expires in 7 days', days: 7 },
+  { value: '30d', label: 'Expires in 30 days', days: 30 },
+] as const;
+
+type LinkLifetime = (typeof LINK_LIFETIMES)[number]['value'];
+
+function linkExpiry(lifetime: LinkLifetime): string | undefined {
+  const days = LINK_LIFETIMES.find((option) => option.value === lifetime)?.days;
+  return days ? new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() : undefined;
+}
+
 export function SharePanel({ documentId, publication, provider, hasUnsyncedChanges, onPublicationChange, onClose }: SharePanelProps) {
   const shares = useResource((signal) => browserApi.get<Share[]>(`/documents/${documentId}/shares`, { signal }), [documentId]);
   const links = useResource((signal) => browserApi.get<ShareLink[]>(`/documents/${documentId}/share-links`, { signal }), [documentId]);
   const [email, setEmail] = useState('');
   const [level, setLevel] = useState<AccessLevel>('VIEW');
   const [linkLevel, setLinkLevel] = useState<LinkLevel>('VIEW');
+  const [linkLifetime, setLinkLifetime] = useState<LinkLifetime>('never');
   const [createdLink, setCreatedLink] = useState<CreatedShareLink | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: 'error' | 'success' | 'warning'; text: string } | null>(null);
@@ -194,11 +209,21 @@ export function SharePanel({ documentId, publication, provider, hasUnsyncedChang
               <option value="VIEW">Anyone signed in with the link can view</option>
               <option value="EDIT">Anyone signed in with the link can edit</option>
             </Select>
+            <Select value={linkLifetime} onChange={(event) => setLinkLifetime(event.target.value as LinkLifetime)} aria-label="Link expiration" className="w-36">
+              {LINK_LIFETIMES.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </Select>
             <Button
               pending={busy === 'link'}
               onClick={() =>
                 void run('link', async () => {
-                  setCreatedLink(await browserApi.post<CreatedShareLink>(`/documents/${documentId}/share-links`, { level: linkLevel }));
+                  setCreatedLink(await browserApi.post<CreatedShareLink>(`/documents/${documentId}/share-links`, {
+                      level: linkLevel,
+                      expiresAt: linkExpiry(linkLifetime),
+                    }));
                   links.reload();
                 })
               }
@@ -217,7 +242,9 @@ export function SharePanel({ documentId, publication, provider, hasUnsyncedChang
               <li key={link.id} className="flex items-center gap-2 text-sm">
                 <span className="flex-1">
                   {link.level === 'EDIT' ? 'Edit link' : 'View link'}
-                  <span className="block text-xs text-zinc-500">Created {formatDateTime(link.createdAt)}</span>
+                  <span className="block text-xs text-zinc-500">
+                    Created {formatDateTime(link.createdAt)} · {link.expiresAt ? `expires ${formatDateTime(link.expiresAt)}` : 'never expires'}
+                  </span>
                 </span>
                 <Button
                   variant="ghost"
