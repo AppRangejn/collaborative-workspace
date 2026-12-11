@@ -1,0 +1,49 @@
+export type ConnectionState = 'connecting' | 'synced' | 'offline' | 'closed';
+
+export type CloseReason = 'unauthorized' | 'forbidden' | 'not-found' | 'deleted' | 'permissions-changed' | 'other';
+
+export const CLOSE_CODES: Readonly<Record<number, CloseReason>> = {
+  4401: 'unauthorized',
+  4403: 'forbidden',
+  4404: 'not-found',
+  4409: 'permissions-changed',
+  4410: 'deleted',
+};
+
+export const closeReasonFromCode = (code: number): CloseReason => CLOSE_CODES[code] ?? 'other';
+
+export interface CollabStatus {
+  state: ConnectionState;
+  closeReason: CloseReason | null;
+  hasUnsyncedChanges: boolean;
+}
+
+export function describeStatus(status: CollabStatus): { label: string; tone: 'ok' | 'warn' | 'error' | 'muted'; detail?: string } {
+  if (status.state === 'closed') {
+    switch (status.closeReason) {
+      case 'deleted':
+        return { label: 'Deleted', tone: 'error', detail: 'This page was moved to trash by another member.' };
+      case 'forbidden':
+      case 'not-found':
+        return { label: 'Access revoked', tone: 'error', detail: 'You no longer have access to this page.' };
+      case 'permissions-changed':
+        return { label: 'Permissions changed', tone: 'warn', detail: 'Your access level changed. Reloading…' };
+      case 'unauthorized':
+        return { label: 'Signed out', tone: 'error', detail: 'Your session expired. Sign in again to keep editing.' };
+      default:
+        return { label: 'Disconnected', tone: 'error' };
+    }
+  }
+  if (status.state === 'offline') {
+    return {
+      label: 'Offline',
+      tone: 'warn',
+      detail: status.hasUnsyncedChanges
+        ? 'You have changes that are not saved yet. They will sync automatically when the connection is back.'
+        : 'Changes will sync when the connection is back.',
+    };
+  }
+  if (status.state === 'connecting') return { label: 'Connecting…', tone: 'muted' };
+  if (status.hasUnsyncedChanges) return { label: 'Saving…', tone: 'muted' };
+  return { label: 'Saved', tone: 'ok' };
+}

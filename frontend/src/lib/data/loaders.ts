@@ -1,0 +1,37 @@
+import 'server-only';
+import { cache } from 'react';
+import { api } from '../api/server';
+import type {
+  BillingOverview,
+  CheckoutSession,
+  DocumentDetails,
+  Invitation,
+  Member,
+  Notification,
+  SearchResult,
+  SharedDocument,
+  TreeNode,
+  UnreadCount,
+  User,
+  Workspace,
+} from '../api/contracts';
+
+export const getCurrentUser = cache(() => api.get<User>('/auth/me'));
+export const getWorkspaces = cache(() => api.get<Workspace[]>('/workspaces'));
+export const getWorkspace = cache((workspaceId: string) => api.get<Workspace>(`/workspaces/${workspaceId}`));
+export const getTree = cache((workspaceId: string) => api.get<TreeNode[]>(`/workspaces/${workspaceId}/documents/tree`));
+export const getTrash = cache((workspaceId: string) => api.get<TreeNode[]>(`/workspaces/${workspaceId}/documents/trash`));
+export const getMembers = cache((workspaceId: string) => api.get<Member[]>(`/workspaces/${workspaceId}/members`));
+export const getWorkspaceInvitations = cache((workspaceId: string) => api.get<Invitation[]>(`/workspaces/${workspaceId}/invitations`));
+export const getMyInvitations = cache(() => api.get<Invitation[]>('/invitations'));
+export const getSharedWithMe = cache(() => api.get<SharedDocument[]>('/documents/shared-with-me'));
+export const getBilling = cache((workspaceId: string) => api.get<BillingOverview>(`/workspaces/${workspaceId}/billing`));
+export const getCheckoutSession = cache((sessionId: string) => api.get<CheckoutSession>(`/billing/checkout-sessions/${sessionId}`));
+export const getUnreadCount = cache(() => api.get<UnreadCount>('/notifications/unread-count'));
+export const getNotifications = cache(() => api.get<Notification[]>('/notifications', { query: { limit: 50 } }));
+export const getDocument = cache((documentId: string, shareToken?: string) =>
+  api.get<DocumentDetails>(`/documents/${documentId}`, { shareToken }),
+);
+export const searchWorkspace = cache((workspaceId: string, q: string) =>
+  api.get<SearchResult[]>(`/workspaces/${workspaceId}/search`, { query: { q, limit: 30 } }),
+);
