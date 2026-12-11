@@ -9,7 +9,6 @@ import { PrismaModule } from './prisma/prisma.module.js';
 import { QueueModule } from './queue/queue.module.js';
 import { RedisModule } from './redis/redis.module.js';
 
-/** Cross-cutting infrastructure shared by the API and collab-gateway processes. */
 @Module({
   imports: [
     ConfigModule,

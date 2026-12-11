@@ -10,32 +10,44 @@ import { HttpAdapterHost } from '@nestjs/core';
 import type { IncomingMessage } from 'node:http';
 import { ClsService } from 'nestjs-cls';
 import { Prisma } from '../../generated/prisma/client.js';
+import { AppException } from '../exceptions/app.exception.js';
+import { ErrorCode } from '../exceptions/error-codes.js';
 import { resolveCorrelationId } from '../utils/correlation-id.util.js';
 
 export interface ErrorResponseBody {
   statusCode: number;
-  error: string;
+  code: ErrorCode;
   message: string | string[];
+  details?: object;
   correlationId: string;
   path: string;
   timestamp: string;
-  /** Structured payload of exceptions that carry more than a message (e.g. health checks). */
-  details?: object;
 }
 
 interface ResolvedError {
   status: number;
+  code: ErrorCode;
   message: string | string[];
   details?: object;
 }
 
-const PRISMA_ERROR_STATUS: Readonly<Record<string, HttpStatus>> = {
-  P2002: HttpStatus.CONFLICT,
-  P2003: HttpStatus.CONFLICT,
-  P2025: HttpStatus.NOT_FOUND,
+const STATUS_CODES: Readonly<Partial<Record<number, ErrorCode>>> = {
+  [HttpStatus.BAD_REQUEST]: ErrorCode.ValidationFailed,
+  [HttpStatus.UNAUTHORIZED]: ErrorCode.Unauthorized,
+  [HttpStatus.FORBIDDEN]: ErrorCode.Forbidden,
+  [HttpStatus.NOT_FOUND]: ErrorCode.NotFound,
+  [HttpStatus.CONFLICT]: ErrorCode.Conflict,
+  [HttpStatus.TOO_MANY_REQUESTS]: ErrorCode.TooManyRequests,
+  [HttpStatus.PAYLOAD_TOO_LARGE]: ErrorCode.PayloadTooLarge,
+  [HttpStatus.SERVICE_UNAVAILABLE]: ErrorCode.ServiceUnavailable,
 };
 
-/** Single place that turns any thrown error into a consistent HTTP response. */
+const PRISMA_ERRORS: Readonly<Record<string, ResolvedError>> = {
+  P2002: { status: HttpStatus.CONFLICT, code: ErrorCode.Conflict, message: 'Resource already exists' },
+  P2003: { status: HttpStatus.CONFLICT, code: ErrorCode.Conflict, message: 'Related resource does not exist' },
+  P2025: { status: HttpStatus.NOT_FOUND, code: ErrorCode.NotFound, message: 'Resource not found' },
+};
+
 @Catch()
 export class AllExceptionsFilter implements ExceptionFilter {
   private readonly logger = new Logger(AllExceptionsFilter.name);
@@ -51,47 +63,56 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const { httpAdapter } = this.httpAdapterHost;
     const ctx = host.switchToHttp();
     const request = ctx.getRequest<IncomingMessage>();
-    const { status, message, details } = this.resolve(exception);
+    const resolved = this.resolve(exception);
 
-    // Expected HTTP errors are already logged by pino-http; log only the unexpected ones.
-    if (!(exception instanceof HttpException)) {
+    if (resolved.status >= HttpStatus.INTERNAL_SERVER_ERROR && !(exception instanceof HttpException)) {
       this.logger.error(exception instanceof Error ? exception.stack : exception);
     }
 
     const body: ErrorResponseBody = {
-      statusCode: status,
-      error: HttpStatus[status] ?? 'ERROR',
-      message,
-      // CLS is not mounted on routes outside the global prefix (health, metrics)
+      statusCode: resolved.status,
+      code: resolved.code,
+      message: resolved.message,
+      ...(resolved.details && { details: resolved.details }),
       correlationId: this.cls.getId() ?? resolveCorrelationId(request),
       path: String(httpAdapter.getRequestUrl(request)),
       timestamp: new Date().toISOString(),
-      ...(details && { details }),
     };
 
-    httpAdapter.reply(ctx.getResponse(), body, status);
+    httpAdapter.reply(ctx.getResponse(), body, resolved.status);
   }
 
   private resolve(exception: unknown): ResolvedError {
+    if (exception instanceof AppException) {
+      return {
+        status: exception.getStatus(),
+        code: exception.code,
+        message: exception.message,
+        details: exception.details,
+      };
+    }
+
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
+      const code = STATUS_CODES[status] ?? ErrorCode.InternalError;
       const response = exception.getResponse();
-      if (typeof response !== 'object' || response === null) {
-        return { status, message: exception.message };
+      if (typeof response === 'object' && response !== null) {
+        if ('message' in response) {
+          return { status, code, message: (response as { message: string | string[] }).message };
+        }
+        return { status, code, message: exception.message, details: response };
       }
-      if ('message' in response) {
-        return { status, message: (response as { message: string | string[] }).message };
-      }
-      return { status, message: exception.message, details: response };
+      return { status, code, message: exception.message };
     }
 
     if (exception instanceof Prisma.PrismaClientKnownRequestError) {
-      const status = PRISMA_ERROR_STATUS[exception.code];
-      if (status) return { status, message: HttpStatus[status] };
+      const known = PRISMA_ERRORS[exception.code];
+      if (known) return known;
     }
 
     return {
       status: HttpStatus.INTERNAL_SERVER_ERROR,
+      code: ErrorCode.InternalError,
       message: 'Internal server error',
     };
   }

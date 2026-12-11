@@ -17,6 +17,13 @@ const PROFILES: Record<AppEnv, Profile> = {
 const parseBoolean = (value: string | undefined): boolean | undefined =>
   value === undefined ? undefined : value === 'true';
 
+const parseTrustProxy = (value: string | undefined): boolean | number | string => {
+  const trimmed = value?.trim();
+  if (!trimmed || trimmed === 'false') return false;
+  if (trimmed === 'true') return true;
+  return /^\d+$/.test(trimmed) ? Number(trimmed) : trimmed;
+};
+
 export const appConfig = registerAs('app', () => {
   const env = resolveAppEnv(process.env.APP_ENV);
   const profile = PROFILES[env];
@@ -31,7 +38,7 @@ export const appConfig = registerAs('app', () => {
       .filter(Boolean),
     logLevel: process.env.LOG_LEVEL ?? profile.logLevel,
     prettyLogs: parseBoolean(process.env.LOG_PRETTY) ?? profile.prettyLogs,
-    swaggerEnabled:
-      parseBoolean(process.env.SWAGGER_ENABLED) ?? profile.swaggerEnabled,
+    swaggerEnabled: parseBoolean(process.env.SWAGGER_ENABLED) ?? profile.swaggerEnabled,
+    trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   };
 });

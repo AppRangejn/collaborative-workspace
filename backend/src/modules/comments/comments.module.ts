@@ -6,10 +6,7 @@ import { CommentsController } from './comments.controller.js';
 import { CommentsService } from './comments.service.js';
 
 @Module({
-  imports: [
-    DocumentAccessModule,
-    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }),
-  ],
+  imports: [DocumentAccessModule, BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS })],
   controllers: [CommentsController],
   providers: [CommentsService],
 })

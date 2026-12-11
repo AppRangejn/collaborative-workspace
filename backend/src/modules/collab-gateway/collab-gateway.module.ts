@@ -1,21 +1,13 @@
-import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
-import { JwtModule } from '@nestjs/jwt';
-import { QUEUES } from '../../constants/index.js';
+import { AccessTokenModule } from '../auth/tokens/access-token.module.js';
 import { DocumentAccessModule } from '../documents/access/document-access.module.js';
-import { CollabPersistenceService } from './collab-persistence.service.js';
+import { CollabSessionService } from './collab-session.service.js';
 import { CollabGateway } from './collab.gateway.js';
+import { CollabMetrics } from './collab.metrics.js';
+import { CollabPersistenceModule } from './persistence/collab-persistence.module.js';
 
 @Module({
-  imports: [
-    JwtModule.register({}),
-    DocumentAccessModule,
-    BullModule.registerQueue(
-      { name: QUEUES.SEARCH_INDEX },
-      { name: QUEUES.PAGE_REVALIDATION },
-      { name: QUEUES.DOCUMENT_SNAPSHOT },
-    ),
-  ],
-  providers: [CollabGateway, CollabPersistenceService],
+  imports: [AccessTokenModule, DocumentAccessModule, CollabPersistenceModule],
+  providers: [CollabGateway, CollabSessionService, CollabMetrics],
 })
 export class CollabGatewayModule {}

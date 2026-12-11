@@ -3,10 +3,6 @@ import { Module } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { redisConfig } from '../../config/index.js';
 
-/**
- * Shared BullMQ connection. Feature modules register their own queues with
- * `BullModule.registerQueue({ name: QUEUES.X })`.
- */
 @Module({
   imports: [
     BullModule.forRootAsync({

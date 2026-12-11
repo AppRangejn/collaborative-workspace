@@ -5,10 +5,6 @@ import { LoggerModule as PinoLoggerModule } from 'nestjs-pino';
 import { resolveCorrelationId } from '../../common/utils/correlation-id.util.js';
 import { appConfig } from '../../config/index.js';
 
-/**
- * Structured JSON logs (pino) + request-scoped context (CLS).
- * Both share the same correlation id, which is also propagated to queue jobs.
- */
 @Module({
   imports: [
     ClsModule.forRoot({

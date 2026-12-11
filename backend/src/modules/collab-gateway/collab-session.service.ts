@@ -1,0 +1,403 @@
+import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
+import * as decoding from 'lib0/decoding';
+import * as encoding from 'lib0/encoding';
+import type { WebSocket } from 'ws';
+import * as awarenessProtocol from 'y-protocols/awareness';
+import * as syncProtocol from 'y-protocols/sync';
+import * as Y from 'yjs';
+import { collabConfig } from '../../config/index.js';
+import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
+import { SnapshotReason } from '../../generated/prisma/enums.js';
+import { DocumentAccessService } from '../documents/access/document-access.service.js';
+import { CollabBusService } from './bus/collab-bus.service.js';
+import type { CollabEventOf } from './bus/collab-events.js';
+import { CollabMetrics } from './collab.metrics.js';
+import { ContentChangeNotifier } from './persistence/content-change.notifier.js';
+import { CrdtStoreService } from './persistence/crdt-store.service.js';
+import { DocumentVersionsService } from './persistence/document-versions.service.js';
+
+const MESSAGE_SYNC = 0;
+const MESSAGE_AWARENESS = 1;
+const MESSAGE_QUERY_AWARENESS = 3;
+const REMOTE_ORIGIN = 'remote';
+const OPEN = 1;
+
+export interface CollabConnection {
+  socket: WebSocket;
+  userId: string;
+  shareToken?: string;
+  canEdit: boolean;
+  awarenessIds: Set<number>;
+}
+
+interface Session {
+  documentId: string;
+  workspaceId: string;
+  doc: Y.Doc;
+  awareness: awarenessProtocol.Awareness;
+  connections: Map<WebSocket, CollabConnection>;
+  pending: Uint8Array[];
+  pendingEditorId: string | null;
+  firstPendingAt: number | null;
+  flushTimer: NodeJS.Timeout | null;
+  idleTimer: NodeJS.Timeout | null;
+  flushing: Promise<void>;
+  lastSnapshotAt: number;
+  closed: boolean;
+}
+
+@Injectable()
+export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(CollabSessionService.name);
+  private readonly sessions = new Map<string, Session>();
+  private readonly loading = new Map<string, Promise<Session>>();
+  private readonly closing = new Map<string, Promise<void>>();
+
+  constructor(
+    private readonly store: CrdtStoreService,
+    private readonly versions: DocumentVersionsService,
+    private readonly notifier: ContentChangeNotifier,
+    private readonly access: DocumentAccessService,
+    private readonly bus: CollabBusService,
+    private readonly metrics: CollabMetrics,
+    @Inject(collabConfig.KEY) private readonly config: ConfigType<typeof collabConfig>,
+  ) {}
+
+  onModuleInit(): void {
+    this.bus.on('document-update', (event) => this.onRemoteUpdate(event));
+    this.bus.on('flush-request', (event) => this.onFlushRequest(event));
+    this.bus.on('documents-deleted', (event) => this.onDocumentsDeleted(event));
+    this.bus.on('access-changed', (event) => this.onAccessChanged(event));
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    await Promise.allSettled([...this.sessions.values()].map((session) => this.closeSession(session, 1001, 'Server shutdown')));
+  }
+
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+
+  async join(documentId: string, workspaceId: string, connection: CollabConnection): Promise<void> {
+    const early: Uint8Array[] = [];
+    const bufferEarly = (data: Buffer): void => {
+      early.push(new Uint8Array(data));
+    };
+    connection.socket.on('message', bufferEarly);
+    let session: Session;
+    try {
+      session = await this.getOrLoad(documentId, workspaceId);
+    } finally {
+      connection.socket.off('message', bufferEarly);
+    }
+
+    if (session.idleTimer) {
+      clearTimeout(session.idleTimer);
+      session.idleTimer = null;
+    }
+    session.connections.set(connection.socket, connection);
+    this.metrics.connections.inc();
+
+    connection.socket.on('message', (data: Buffer) => this.onMessage(session, connection, new Uint8Array(data)));
+    connection.socket.on('close', () => this.leave(session, connection));
+    if (connection.socket.readyState !== connection.socket.OPEN) {
+      this.leave(session, connection);
+      return;
+    }
+
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
+    syncProtocol.writeSyncStep1(encoder, session.doc);
+    this.send(connection, encoding.toUint8Array(encoder));
+
+    const states = session.awareness.getStates();
+    if (states.size > 0) {
+      const awarenessEncoder = encoding.createEncoder();
+      encoding.writeVarUint(awarenessEncoder, MESSAGE_AWARENESS);
+      encoding.writeVarUint8Array(
+        awarenessEncoder,
+        awarenessProtocol.encodeAwarenessUpdate(session.awareness, [...states.keys()]),
+      );
+      this.send(connection, encoding.toUint8Array(awarenessEncoder));
+    }
+
+    for (const message of early) this.onMessage(session, connection, message);
+  }
+
+  async flush(documentId: string): Promise<void> {
+    const session = this.sessions.get(documentId);
+    if (session) await this.flushSession(session);
+  }
+
+  private async getOrLoad(documentId: string, workspaceId: string): Promise<Session> {
+    await this.closing.get(documentId);
+    const existing = this.sessions.get(documentId);
+    if (existing && !existing.closed) return existing;
+    const inflight = this.loading.get(documentId);
+    if (inflight) return inflight;
+
+    const promise = this.load(documentId, workspaceId).finally(() => this.loading.delete(documentId));
+    this.loading.set(documentId, promise);
+    return promise;
+  }
+
+  private async load(documentId: string, workspaceId: string): Promise<Session> {
+    const { doc, pendingUpdates } = await this.store.load(documentId);
+    const lastSnapshotAt = (await this.versions.lastSnapshotAt(documentId))?.getTime() ?? 0;
+    const awareness = new awarenessProtocol.Awareness(doc);
+    awareness.setLocalState(null);
+
+    const session: Session = {
+      documentId,
+      workspaceId,
+      doc,
+      awareness,
+      connections: new Map(),
+      pending: [],
+      pendingEditorId: null,
+      firstPendingAt: null,
+      flushTimer: null,
+      idleTimer: null,
+      flushing: Promise.resolve(),
+      lastSnapshotAt,
+      closed: false,
+    };
+
+    doc.on('update', (update: Uint8Array, origin: unknown) => this.onDocUpdate(session, update, origin));
+    awareness.on('update', (changes: { added: number[]; updated: number[]; removed: number[] }, origin: unknown) =>
+      this.onAwarenessUpdate(session, changes, origin),
+    );
+
+    this.sessions.set(documentId, session);
+    this.metrics.sessions.set(this.sessions.size);
+    await this.bus.markLive(documentId, true);
+    this.logger.log({ event: 'collab.session_opened', documentId, replayedUpdates: pendingUpdates });
+    return session;
+  }
+
+  private onMessage(session: Session, connection: CollabConnection, data: Uint8Array): void {
+    try {
+      const decoder = decoding.createDecoder(data);
+      const messageType = decoding.readVarUint(decoder);
+
+      if (messageType === MESSAGE_SYNC) {
+        this.onSyncMessage(session, connection, decoder);
+      } else if (messageType === MESSAGE_AWARENESS) {
+        awarenessProtocol.applyAwarenessUpdate(session.awareness, decoding.readVarUint8Array(decoder), connection);
+      } else if (messageType === MESSAGE_QUERY_AWARENESS) {
+        const encoder = encoding.createEncoder();
+        encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
+        encoding.writeVarUint8Array(
+          encoder,
+          awarenessProtocol.encodeAwarenessUpdate(session.awareness, [...session.awareness.getStates().keys()]),
+        );
+        this.send(connection, encoding.toUint8Array(encoder));
+      }
+    } catch (error) {
+      this.logger.warn({ event: 'collab.message_rejected', documentId: session.documentId, error: String(error) });
+      connection.socket.close(1003, 'Malformed message');
+    }
+  }
+
+  private onSyncMessage(session: Session, connection: CollabConnection, decoder: decoding.Decoder): void {
+    const syncType = decoding.readVarUint(decoder);
+
+    if (syncType === syncProtocol.messageYjsSyncStep1) {
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MESSAGE_SYNC);
+      syncProtocol.readSyncStep1(decoder, encoder, session.doc);
+      this.send(connection, encoding.toUint8Array(encoder));
+      return;
+    }
+
+    if (syncType === syncProtocol.messageYjsSyncStep2 || syncType === syncProtocol.messageYjsUpdate) {
+      const update = decoding.readVarUint8Array(decoder);
+      if (!connection.canEdit) {
+        this.metrics.updatesRejected.inc();
+        return;
+      }
+      Y.applyUpdate(session.doc, update, connection);
+      this.metrics.updatesApplied.inc();
+    }
+  }
+
+  private onDocUpdate(session: Session, update: Uint8Array, origin: unknown): void {
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_SYNC);
+    syncProtocol.writeUpdate(encoder, update);
+    const message = encoding.toUint8Array(encoder);
+    for (const connection of session.connections.values()) {
+      if (connection !== origin) this.send(connection, message);
+    }
+
+    if (origin === REMOTE_ORIGIN) return;
+
+    const editor = origin && typeof origin === 'object' && 'userId' in origin ? (origin as CollabConnection).userId : null;
+    session.pending.push(update);
+    session.pendingEditorId = editor ?? session.pendingEditorId;
+    session.firstPendingAt ??= Date.now();
+    this.scheduleFlush(session);
+
+    void this.bus
+      .publish({
+        type: 'document-update',
+        documentId: session.documentId,
+        update: Buffer.from(update).toString('base64'),
+        origin: this.bus.instanceId,
+      })
+      .catch((error: unknown) => this.logger.warn({ event: 'collab.bus_publish_failed', error: String(error) }));
+  }
+
+  private onAwarenessUpdate(
+    session: Session,
+    { added, updated, removed }: { added: number[]; updated: number[]; removed: number[] },
+    origin: unknown,
+  ): void {
+    const connection = origin && typeof origin === 'object' && 'awarenessIds' in origin ? (origin as CollabConnection) : null;
+    if (connection) {
+      added.forEach((id) => connection.awarenessIds.add(id));
+      removed.forEach((id) => connection.awarenessIds.delete(id));
+    }
+    const changed = [...added, ...updated, ...removed];
+    const encoder = encoding.createEncoder();
+    encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
+    encoding.writeVarUint8Array(encoder, awarenessProtocol.encodeAwarenessUpdate(session.awareness, changed));
+    const message = encoding.toUint8Array(encoder);
+    for (const target of session.connections.values()) this.send(target, message);
+  }
+
+  private scheduleFlush(session: Session): void {
+    if (session.flushTimer) clearTimeout(session.flushTimer);
+    const waited = Date.now() - (session.firstPendingAt ?? Date.now());
+    const delay = waited >= COLLAB_PERSIST_MAX_WAIT_MS ? 0 : this.config.persistDebounceMs;
+    session.flushTimer = setTimeout(() => void this.flushSession(session), delay);
+  }
+
+  private flushSession(session: Session): Promise<void> {
+    session.flushing = session.flushing.then(() => this.persistPending(session));
+    return session.flushing;
+  }
+
+  private async persistPending(session: Session): Promise<void> {
+    if (session.flushTimer) {
+      clearTimeout(session.flushTimer);
+      session.flushTimer = null;
+    }
+    if (session.pending.length === 0) return;
+
+    const updates = session.pending;
+    const editorId = session.pendingEditorId;
+    session.pending = [];
+    session.pendingEditorId = null;
+    session.firstPendingAt = null;
+
+    const end = this.metrics.flushDuration.startTimer();
+    try {
+      const merged = Y.mergeUpdates(updates);
+      const change = await this.store.persist(session.documentId, merged, this.store.extract(session.doc), editorId);
+      await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
+      await this.maybeSnapshot(session);
+      this.metrics.flushes.inc({ result: 'ok' });
+    } catch (error) {
+      session.pending = [...updates, ...session.pending];
+      session.pendingEditorId ??= editorId;
+      session.firstPendingAt ??= Date.now();
+      this.metrics.flushes.inc({ result: 'error' });
+      this.logger.error({ event: 'collab.flush_failed', documentId: session.documentId, error: String(error) });
+      if (!session.closed) session.flushTimer = setTimeout(() => void this.flushSession(session), this.config.persistDebounceMs * 2);
+    } finally {
+      end();
+    }
+  }
+
+  private async maybeSnapshot(session: Session): Promise<void> {
+    if (Date.now() - session.lastSnapshotAt < this.config.snapshotIntervalMs) return;
+    session.lastSnapshotAt = Date.now();
+    await this.versions.createSnapshot(session.documentId, session.doc, SnapshotReason.AUTO, null);
+  }
+
+  private leave(session: Session, connection: CollabConnection): void {
+    if (!session.connections.delete(connection.socket)) return;
+    this.metrics.connections.dec();
+    awarenessProtocol.removeAwarenessStates(session.awareness, [...connection.awarenessIds], null);
+
+    if (session.connections.size === 0 && !session.closed) {
+      void this.flushSession(session);
+      session.idleTimer = setTimeout(() => {
+        if (session.connections.size === 0) void this.closeSession(session, 1000, 'Idle');
+      }, COLLAB_SESSION_IDLE_MS);
+    }
+  }
+
+  private closeSession(session: Session, code: number, reason: string): Promise<void> {
+    if (session.closed) return this.closing.get(session.documentId) ?? Promise.resolve();
+    session.closed = true;
+    const done = this.finishClose(session, code, reason).finally(() => this.closing.delete(session.documentId));
+    this.closing.set(session.documentId, done);
+    return done;
+  }
+
+  private async finishClose(session: Session, code: number, reason: string): Promise<void> {
+    if (session.idleTimer) clearTimeout(session.idleTimer);
+    await this.flushSession(session).catch(() => undefined);
+    for (const connection of session.connections.values()) connection.socket.close(code, reason);
+    session.connections.clear();
+    session.awareness.destroy();
+    session.doc.destroy();
+    this.sessions.delete(session.documentId);
+    this.metrics.sessions.set(this.sessions.size);
+    await this.bus.markLive(session.documentId, false).catch(() => undefined);
+    this.logger.log({ event: 'collab.session_closed', documentId: session.documentId, reason });
+  }
+
+  private onRemoteUpdate(event: CollabEventOf<'document-update'>): void {
+    if (event.origin === this.bus.instanceId) return;
+    const session = this.sessions.get(event.documentId);
+    if (!session || session.closed) return;
+    Y.applyUpdate(session.doc, Buffer.from(event.update, 'base64'), REMOTE_ORIGIN);
+  }
+
+  private async onFlushRequest(event: CollabEventOf<'flush-request'>): Promise<void> {
+    const session = this.sessions.get(event.documentId);
+    if (!session) return;
+    await this.flushSession(session);
+    await this.bus.publish({ type: 'flush-done', requestId: event.requestId });
+  }
+
+  private async onDocumentsDeleted(event: CollabEventOf<'documents-deleted'>): Promise<void> {
+    const sessions = event.documentIds
+      .map((id) => this.sessions.get(id))
+      .filter((session): session is Session => session !== undefined);
+    await Promise.all(sessions.map((session) => this.closeSession(session, WS_CLOSE.DOCUMENT_DELETED, 'Document deleted')));
+  }
+
+  private async onAccessChanged(event: CollabEventOf<'access-changed'>): Promise<void> {
+    const affected = [...this.sessions.values()].filter(
+      (session) =>
+        (event.workspaceId !== undefined && session.workspaceId === event.workspaceId) ||
+        (event.documentIds?.includes(session.documentId) ?? false),
+    );
+    for (const session of affected) {
+      for (const connection of session.connections.values()) {
+        const access = await this.access.resolve({
+          userId: connection.userId,
+          documentId: session.documentId,
+          shareToken: connection.shareToken,
+        });
+        if (!access?.permissions.canView) {
+          connection.socket.close(WS_CLOSE.FORBIDDEN, 'Access revoked');
+        } else if (access.permissions.canEdit !== connection.canEdit) {
+          connection.socket.close(WS_CLOSE.PERMISSIONS_CHANGED, 'Permissions changed');
+        }
+      }
+    }
+  }
+
+  private send(connection: CollabConnection, message: Uint8Array): void {
+    if (connection.socket.readyState !== OPEN) return;
+    connection.socket.send(message, (error) => {
+      if (error) connection.socket.close();
+    });
+  }
+}

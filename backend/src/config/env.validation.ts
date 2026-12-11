@@ -47,6 +47,10 @@ export class EnvironmentVariables {
   @IsBooleanString()
   SWAGGER_ENABLED?: string;
 
+  @IsOptional()
+  @IsString()
+  TRUST_PROXY?: string;
+
   @IsUrl({ protocols: ['postgres', 'postgresql'], require_tld: false })
   DATABASE_URL: string;
 
@@ -93,6 +97,10 @@ export class EnvironmentVariables {
 
   @IsUrl({ require_tld: false })
   FRONTEND_URL: string;
+
+  @IsOptional()
+  @IsUrl({ require_tld: false })
+  FRONTEND_INTERNAL_URL?: string;
 
   @IsString()
   @MinLength(16)

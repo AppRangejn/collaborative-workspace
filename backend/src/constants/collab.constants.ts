@@ -1,7 +1,21 @@
 export const COLLAB_WS_PATH = '/collab';
 
-/** Root Y.XmlFragment / Y.Map names inside a document's Y.Doc. */
 export const YDOC_FIELDS = {
+  TITLE: 'title',
   CONTENT: 'content',
-  META: 'meta',
+} as const;
+
+export const COLLAB_CHANNEL = 'collab:events';
+export const COLLAB_LIVE_DOCS_KEY = 'collab:live-docs';
+export const COLLAB_FLUSH_TIMEOUT_MS = 3_000;
+export const COLLAB_PERSIST_MAX_WAIT_MS = 10_000;
+export const COLLAB_SESSION_IDLE_MS = 30_000;
+export const COLLAB_AUTO_SNAPSHOTS_KEPT = 50;
+
+export const WS_CLOSE = {
+  UNAUTHORIZED: 4401,
+  FORBIDDEN: 4403,
+  NOT_FOUND: 4404,
+  DOCUMENT_DELETED: 4410,
+  PERMISSIONS_CHANGED: 4409,
 } as const;

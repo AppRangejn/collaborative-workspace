@@ -1,0 +1,104 @@
+import { Inject, Injectable, Logger } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
+import { Redis } from 'ioredis';
+import { frontendConfig } from '../../config/index.js';
+import { NotFoundAppException } from '../../common/exceptions/index.js';
+import { uniqueSlug } from '../../common/utils/slug.util.js';
+import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT } from '../../constants/index.js';
+import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
+import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
+import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
+import { DocumentAccessService } from './access/document-access.service.js';
+import { sanitizeBlocks } from './content/sanitize.js';
+import { summarize } from './content/ydoc-content.js';
+import { PublicationInfoDto } from './dto/document.dto.js';
+import { PublicPageDto } from './dto/public-page.dto.js';
+
+@Injectable()
+export class PublicationService {
+  private readonly logger = new Logger(PublicationService.name);
+
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly access: DocumentAccessService,
+    private readonly collabBus: CollabBusService,
+    private readonly notifier: ContentChangeNotifier,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
+  ) {}
+
+  async publish(userId: string, documentId: string): Promise<PublicationInfoDto> {
+    const access = await this.access.require({ userId, documentId }, 'manage');
+    const flushed = await this.collabBus.requestFlush(documentId);
+
+    const document = await this.prisma.document.findUniqueOrThrow({
+      where: { id: documentId },
+      select: { title: true, publication: true },
+    });
+    const publication =
+      document.publication ??
+      (await this.prisma.documentPublication.create({
+        data: { documentId, slug: uniqueSlug(document.title), publishedById: userId },
+      }));
+
+    await Promise.all([
+      this.notifier.enqueueRevalidation(documentId, publication.slug, { immediate: true }),
+      this.notifier.invalidateTree(access.workspaceId),
+    ]);
+    this.logger.log({
+      event: 'document.published',
+      documentId,
+      slug: publication.slug,
+      userId,
+      flushedLiveSession: flushed,
+      alreadyPublished: document.publication !== null,
+    });
+    return this.toInfo(publication);
+  }
+
+  async unpublish(userId: string, documentId: string): Promise<void> {
+    const access = await this.access.require({ userId, documentId }, 'manage');
+    const publication = await this.prisma.documentPublication.findUnique({ where: { documentId } });
+    if (!publication) throw new NotFoundAppException('Publication');
+    await this.prisma.documentPublication.delete({ where: { documentId } });
+    await Promise.all([
+      this.notifier.enqueueRevalidation(documentId, publication.slug, { immediate: true }),
+      this.notifier.invalidateTree(access.workspaceId),
+    ]);
+    this.logger.log({ event: 'document.unpublished', documentId, slug: publication.slug, userId });
+  }
+
+  async publicPage(slug: string): Promise<PublicPageDto> {
+    const key = CACHE_KEYS.publicPage(slug);
+    const cached = await this.redis.get(key);
+    if (cached) return JSON.parse(cached) as PublicPageDto;
+
+    const publication = await this.prisma.documentPublication.findUnique({
+      where: { slug },
+      include: {
+        document: { select: { title: true, contentText: true, contentBlocks: true, contentVersion: true, updatedAt: true, deletedAt: true } },
+      },
+    });
+    if (!publication || publication.document.deletedAt) throw new NotFoundAppException('Page');
+
+    const page: PublicPageDto = {
+      slug,
+      title: publication.document.title || 'Untitled',
+      description: summarize(publication.document.contentText),
+      blocks: sanitizeBlocks(publication.document.contentBlocks),
+      contentVersion: publication.document.contentVersion,
+      publishedAt: publication.publishedAt.toISOString(),
+      updatedAt: publication.document.updatedAt.toISOString(),
+    };
+    await this.redis.set(key, JSON.stringify(page), 'EX', CACHE_TTL_SECONDS.PUBLIC_PAGE);
+    return page;
+  }
+
+  toInfo(publication: { slug: string; publishedAt: Date }): PublicationInfoDto {
+    return {
+      slug: publication.slug,
+      url: `${this.frontend.url}/p/${publication.slug}`,
+      publishedAt: publication.publishedAt.toISOString(),
+    };
+  }
+}

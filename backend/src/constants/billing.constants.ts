@@ -9,7 +9,6 @@ export interface PlanLimits {
 }
 
 export interface PlanPrice {
-  /** Monthly price used by the mock checkout. */
   readonly amountCents: number;
   readonly currency: string;
 }
@@ -17,7 +16,6 @@ export interface PlanPrice {
 const MB = 1024 * 1024;
 const GB = 1024 * MB;
 
-/** Keyed by the database enum, so a new plan cannot be added without limits. */
 export const PLAN_LIMITS: Readonly<Record<PlanCode, PlanLimits>> = {
   FREE: { maxMembers: 3, maxDocuments: 50, maxStorageBytes: 100 * MB },
   PRO: { maxMembers: 10, maxDocuments: 1_000, maxStorageBytes: 5 * GB },

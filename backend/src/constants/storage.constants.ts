@@ -7,3 +7,5 @@ export const ALLOWED_ATTACHMENT_MIME_TYPES = [
   'image/gif',
   'image/webp',
 ] as const;
+
+export type AttachmentMimeType = (typeof ALLOWED_ATTACHMENT_MIME_TYPES)[number];

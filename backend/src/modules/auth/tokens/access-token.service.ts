@@ -1,0 +1,45 @@
+import { Inject, Injectable } from '@nestjs/common';
+import type { ConfigType } from '@nestjs/config';
+import { JwtService } from '@nestjs/jwt';
+import { authConfig } from '../../../config/index.js';
+import type { AuthUser } from '../../../common/types/auth-user.js';
+
+interface AccessTokenPayload {
+  sub: string;
+  email: string;
+  typ: 'access';
+}
+
+@Injectable()
+export class AccessTokenService {
+  constructor(
+    private readonly jwt: JwtService,
+    @Inject(authConfig.KEY) private readonly config: ConfigType<typeof authConfig>,
+  ) {}
+
+  get ttlSeconds(): number {
+    return this.config.accessTtlSeconds;
+  }
+
+  sign(user: AuthUser): Promise<string> {
+    const payload: AccessTokenPayload = { sub: user.id, email: user.email, typ: 'access' };
+    return this.jwt.signAsync(payload, {
+      secret: this.config.accessSecret,
+      expiresIn: this.config.accessTtlSeconds,
+      algorithm: 'HS256',
+    });
+  }
+
+  async verify(token: string): Promise<AuthUser | null> {
+    try {
+      const payload = await this.jwt.verifyAsync<AccessTokenPayload>(token, {
+        secret: this.config.accessSecret,
+        algorithms: ['HS256'],
+      });
+      if (payload.typ !== 'access' || typeof payload.sub !== 'string') return null;
+      return { id: payload.sub, email: payload.email };
+    } catch {
+      return null;
+    }
+  }
+}

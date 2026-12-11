@@ -23,7 +23,6 @@ export class HealthController {
     private readonly indicator: HealthIndicatorService,
     private readonly prisma: PrismaService,
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
-    /** Present only in the API process. */
     @Optional() private readonly storage?: StorageService,
   ) {}
 

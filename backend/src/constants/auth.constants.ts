@@ -1,4 +1,7 @@
-export const REFRESH_TOKEN_COOKIE = 'refresh_token';
-export const REFRESH_TOKEN_COOKIE_PATH = '/api/v1/auth';
-
 export const IS_PUBLIC_ROUTE_KEY = 'isPublicRoute';
+
+export const PASSWORD_MIN_LENGTH = 8;
+export const PASSWORD_MAX_LENGTH = 128;
+export const OPAQUE_TOKEN_BYTES = 32;
+export const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+export const REFRESH_REUSE_GRACE_MS = 10_000;

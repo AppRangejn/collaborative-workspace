@@ -1,20 +1,30 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
 import { QUEUES } from '../../constants/index.js';
+import { PlanLimitsModule } from '../billing/plan-limits/plan-limits.module.js';
+import { CollabPersistenceModule } from '../collab-gateway/persistence/collab-persistence.module.js';
+import { WorkspaceAccessModule } from '../workspaces/access/workspace-access.module.js';
 import { DocumentAccessModule } from './access/document-access.module.js';
+import { AttachmentsController } from './attachments.controller.js';
+import { AttachmentsService } from './attachments.service.js';
 import { DocumentsController } from './documents.controller.js';
 import { DocumentsService } from './documents.service.js';
+import { PageRevalidationProcessor } from './page-revalidation.processor.js';
+import { PublicPagesController } from './public-pages.controller.js';
+import { PublicationService } from './publication.service.js';
+import { SharingController } from './sharing.controller.js';
+import { SharingService } from './sharing.service.js';
+import { VersionsController } from './versions.controller.js';
 
 @Module({
   imports: [
     DocumentAccessModule,
-    BullModule.registerQueue(
-      { name: QUEUES.SEARCH_INDEX },
-      { name: QUEUES.PAGE_REVALIDATION },
-    ),
+    WorkspaceAccessModule,
+    PlanLimitsModule,
+    CollabPersistenceModule,
+    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }, { name: QUEUES.PAGE_REVALIDATION }),
   ],
-  controllers: [DocumentsController],
-  providers: [DocumentsService],
-  exports: [DocumentsService, DocumentAccessModule],
+  controllers: [DocumentsController, SharingController, PublicPagesController, AttachmentsController, VersionsController],
+  providers: [DocumentsService, SharingService, PublicationService, AttachmentsService, PageRevalidationProcessor],
 })
 export class DocumentsModule {}

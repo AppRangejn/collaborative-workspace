@@ -3,19 +3,19 @@ export const QUEUES = {
   BILLING_WEBHOOK: 'billing-webhook',
   PAGE_REVALIDATION: 'page-revalidation',
   NOTIFICATIONS: 'notifications',
-  DOCUMENT_SNAPSHOT: 'document-snapshot',
 } as const;
 
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
 
 export const JOBS = {
   INDEX_DOCUMENT: 'index-document',
-  REMOVE_DOCUMENT_FROM_INDEX: 'remove-document-from-index',
   PROCESS_BILLING_EVENT: 'process-billing-event',
   REVALIDATE_PUBLIC_PAGE: 'revalidate-public-page',
-  SEND_MENTION_NOTIFICATION: 'send-mention-notification',
-  SEND_WORKSPACE_INVITATION: 'send-workspace-invitation',
-  CREATE_DOCUMENT_SNAPSHOT: 'create-document-snapshot',
+  NOTIFY_MENTION: 'notify-mention',
+  NOTIFY_COMMENT_REPLY: 'notify-comment-reply',
+  NOTIFY_DOCUMENT_SHARED: 'notify-document-shared',
+  NOTIFY_WORKSPACE_INVITATION: 'notify-workspace-invitation',
 } as const;
 
-export type JobName = (typeof JOBS)[keyof typeof JOBS];
+export const SEARCH_INDEX_DEBOUNCE_MS = 1_500;
+export const PAGE_REVALIDATION_DEBOUNCE_MS = 2_000;

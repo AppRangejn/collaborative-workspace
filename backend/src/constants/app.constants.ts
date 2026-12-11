@@ -3,6 +3,6 @@ export const API_DEFAULT_VERSION = '1';
 export const SWAGGER_PATH = 'api/docs';
 
 export const CORRELATION_ID_HEADER = 'x-correlation-id';
+export const SHARE_TOKEN_HEADER = 'x-share-token';
 
-/** Routes served outside of the versioned `/api` prefix. */
 export const UNPREFIXED_ROUTES = ['health', 'metrics'] as const;

@@ -2,10 +2,6 @@ import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { CORRELATION_ID_HEADER } from '../../constants/index.js';
 
-/**
- * Idempotent: the first caller (logger or CLS middleware) generates the id and
- * stores it on the request header; later callers read the same value.
- */
 export function resolveCorrelationId(
   req: IncomingMessage,
   res?: ServerResponse,

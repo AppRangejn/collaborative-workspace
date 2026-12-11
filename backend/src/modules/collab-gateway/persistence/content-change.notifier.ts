@@ -1,0 +1,80 @@
+import { InjectQueue } from '@nestjs/bullmq';
+import { Inject, Injectable } from '@nestjs/common';
+import { Queue } from 'bullmq';
+import { Redis } from 'ioredis';
+import { ClsService } from 'nestjs-cls';
+import {
+  CACHE_KEYS,
+  JOBS,
+  PAGE_REVALIDATION_DEBOUNCE_MS,
+  QUEUES,
+  REDIS_CLIENT,
+  SEARCH_INDEX_DEBOUNCE_MS,
+} from '../../../constants/index.js';
+import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
+
+export interface IndexDocumentJob {
+  documentId: string;
+  correlationId?: string;
+}
+
+export interface RevalidatePageJob {
+  documentId: string;
+  slug: string;
+  correlationId?: string;
+}
+
+@Injectable()
+export class ContentChangeNotifier {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cls: ClsService,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @InjectQueue(QUEUES.SEARCH_INDEX) private readonly searchQueue: Queue<IndexDocumentJob>,
+    @InjectQueue(QUEUES.PAGE_REVALIDATION) private readonly revalidationQueue: Queue<RevalidatePageJob>,
+  ) {}
+
+  async contentChanged(documentId: string, workspaceId: string, options: { treeChanged: boolean }): Promise<void> {
+    const tasks: Promise<unknown>[] = [this.enqueueIndex(documentId)];
+    if (options.treeChanged) tasks.push(this.invalidateTree(workspaceId));
+    const publication = await this.prisma.documentPublication.findUnique({
+      where: { documentId },
+      select: { slug: true },
+    });
+    if (publication) tasks.push(this.enqueueRevalidation(documentId, publication.slug));
+    await Promise.all(tasks);
+  }
+
+  async invalidateTree(workspaceId: string): Promise<void> {
+    await this.redis.incr(CACHE_KEYS.treeVersion(workspaceId));
+  }
+
+  async enqueueIndex(documentId: string): Promise<void> {
+    await this.searchQueue.add(
+      JOBS.INDEX_DOCUMENT,
+      { documentId, correlationId: this.correlationId() },
+      {
+        delay: SEARCH_INDEX_DEBOUNCE_MS,
+        deduplication: { id: `index:${documentId}`, ttl: SEARCH_INDEX_DEBOUNCE_MS, extend: true, replace: true },
+      },
+    );
+  }
+
+  async enqueueRevalidation(documentId: string, slug: string, options: { immediate?: boolean } = {}): Promise<void> {
+    await this.redis.del(CACHE_KEYS.publicPage(slug));
+    await this.revalidationQueue.add(
+      JOBS.REVALIDATE_PUBLIC_PAGE,
+      { documentId, slug, correlationId: this.correlationId() },
+      options.immediate
+        ? {}
+        : {
+            delay: PAGE_REVALIDATION_DEBOUNCE_MS,
+            deduplication: { id: `revalidate:${slug}`, ttl: PAGE_REVALIDATION_DEBOUNCE_MS, extend: true, replace: true },
+          },
+    );
+  }
+
+  private correlationId(): string | undefined {
+    return this.cls.isActive() ? this.cls.getId() : undefined;
+  }
+}
