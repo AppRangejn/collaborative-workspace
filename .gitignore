@@ -1,0 +1,22 @@
+# dependencies
+node_modules/
+
+# build output
+dist/
+.next/
+out/
+coverage/
+*.tsbuildinfo
+
+# generated
+backend/src/generated/
+
+# env (examples are committed)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# misc
+.DS_Store
+*.log
