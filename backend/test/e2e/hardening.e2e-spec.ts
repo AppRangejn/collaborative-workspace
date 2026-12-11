@@ -2,7 +2,7 @@ import type { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { appendParagraph, connectCollab, documentText, type CollabClient } from './support/collab-client.js';
-import { createDocument, createWorkspace, type DocumentBody } from './support/fixtures.js';
+import { addMember, createDocument, createWorkspace, type DocumentBody } from './support/fixtures.js';
 import type { ApiError } from './support/http-client.js';
 import { freePort } from './support/ports.js';
 import { startTestStack, type TestStack } from './support/test-app.js';
@@ -146,5 +146,55 @@ describe('hardening against the review findings', () => {
     const page = await stack.http.get<{ blocks: unknown[] }>(`/public/pages/${published.body.slug}`);
     expect(JSON.stringify(page.body.blocks)).toContain('typed before the second gateway opened the room');
     expect(JSON.stringify(page.body.blocks)).toContain('typed on the second gateway');
+  });
+
+  it('an admin cannot invite another admin, while the owner can', async () => {
+    const workspace = await createWorkspace(owner, 'Invites');
+    const admin = await registerUser(stack.http, 'Admin');
+    await addMember(owner, workspace.id, admin, 'ADMIN');
+
+    const byAdmin = await admin.http.post<ApiError>(`/workspaces/${workspace.id}/invitations`, {
+      email: `admin-target-${Date.now()}@e2e.test`,
+      role: 'ADMIN',
+    });
+    expect(byAdmin.status).toBe(403);
+    expect(byAdmin.body.code).toBe('FORBIDDEN');
+    const byOwner = await owner.http.post(`/workspaces/${workspace.id}/invitations`, {
+      email: `owner-target-${Date.now()}@e2e.test`,
+      role: 'ADMIN',
+    });
+    expect(byOwner.status).toBe(201);
+  });
+
+  it('the inbox stops showing the live title of a page the recipient can no longer open', async () => {
+    const workspace = await createWorkspace(owner, 'Inbox');
+    const document = await createDocument(owner, workspace.id, 'Shared title');
+    const outsider = await registerUser(stack.http, 'Outsider');
+    expect((await owner.http.put(`/documents/${document.id}/shares`, { email: outsider.email, level: 'VIEW' })).status).toBe(200);
+
+    type Inbox = Array<{ documentId: string | null; payload: { documentTitle?: string } }>;
+    const shared = await waitFor(async () => {
+      const inbox = await outsider.http.get<Inbox>('/notifications');
+      return inbox.body.find((n) => n.documentId === document.id);
+    }, { message: 'share notification' });
+    expect(shared.payload.documentTitle).toBe('Shared title');
+
+    expect((await owner.http.delete(`/documents/${document.id}/shares/${outsider.id}`)).status).toBe(204);
+    const client = connectCollab(stack.collabUrl, document.id, owner.token);
+    clients.push(client);
+    await client.synced();
+    const title = client.doc.getText('title');
+    client.doc.transact(() => {
+      title.delete(0, title.length);
+      title.insert(0, 'Secret new title');
+    });
+    await waitFor(async () => (await owner.http.get<DocumentBody>(`/documents/${document.id}`)).body.title === 'Secret new title', {
+      message: 'title persisted',
+    });
+
+    const inbox = await outsider.http.get<Inbox>('/notifications');
+    const after = inbox.body.find((n) => n.documentId === document.id);
+    expect(after?.payload.documentTitle).toBe('Shared title');
+    expect(JSON.stringify(inbox.body)).not.toContain('Secret new title');
   });
 });

@@ -8,7 +8,7 @@ import {
   type DocumentCapability,
   type PermissionInput,
 } from '../../src/modules/documents/access/permissions.js';
-import { canAssignRole, canManageWorkspace, hasWorkspaceRole } from '../../src/modules/workspaces/access/workspace-roles.js';
+import { canAssignRole, canInviteWithRole, canManageWorkspace, hasWorkspaceRole } from '../../src/modules/workspaces/access/workspace-roles.js';
 
 const input = (overrides: Partial<PermissionInput>): PermissionInput => ({
   workspaceRole: null,
@@ -105,5 +105,16 @@ describe('workspace roles', () => {
     [WorkspaceRole.EDITOR, WorkspaceRole.VIEWER, WorkspaceRole.EDITOR, false],
   ])('%s changing %s to %s → %s', (actor, target, next, allowed) => {
     expect(canAssignRole(actor, target, next)).toBe(allowed);
+  });
+
+  it.each([
+    [WorkspaceRole.OWNER, WorkspaceRole.ADMIN, true],
+    [WorkspaceRole.OWNER, WorkspaceRole.OWNER, false],
+    [WorkspaceRole.ADMIN, WorkspaceRole.EDITOR, true],
+    [WorkspaceRole.ADMIN, WorkspaceRole.VIEWER, true],
+    [WorkspaceRole.ADMIN, WorkspaceRole.ADMIN, false],
+    [WorkspaceRole.EDITOR, WorkspaceRole.VIEWER, false],
+  ])('%s inviting as %s → %s', (actor, role, allowed) => {
+    expect(canInviteWithRole(actor, role)).toBe(allowed);
   });
 });

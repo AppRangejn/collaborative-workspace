@@ -149,6 +149,17 @@ describe('billing webhook idempotency', () => {
     expect(ctx.db.billingEvent.rows.every((row) => row.status === 'PROCESSED')).toBe(true);
   });
 
+  it('two payments for the same checkout session charge and change the plan only once', async () => {
+    await deliver(ctx.service, checkoutEvent('evt_00000011', 'pi_first'));
+    await deliver(ctx.service, checkoutEvent('evt_00000012', 'pi_second'));
+    for (const job of ctx.jobs) await ctx.service.process(job.data.billingEventId);
+
+    expect(ctx.db.payment.rows).toHaveLength(1);
+    expect(ctx.db.payment.rows[0]).toMatchObject({ externalPaymentId: 'pi_first' });
+    expect(ctx.db.checkoutSession.rows[0]).toMatchObject({ status: 'COMPLETED' });
+    expect(ctx.db.billingEvent.rows.every((row) => row.status === 'PROCESSED')).toBe(true);
+  });
+
   it('a failed processing attempt is rolled back, marked FAILED and succeeds on retry', async () => {
     ctx.db.checkoutSession.rows = [];
     await deliver(ctx.service, checkoutEvent('evt_00000008'));

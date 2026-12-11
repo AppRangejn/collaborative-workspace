@@ -5,7 +5,8 @@ const matches = (row: Row, where: Where): boolean =>
   Object.entries(where).every(([key, expected]) => {
     const actual = row[key];
     if (expected && typeof expected === 'object' && !(expected instanceof Date)) {
-      const condition = expected as { lt?: number; lte?: number };
+      const condition = expected as { lt?: number; lte?: number; not?: unknown };
+      if ('not' in condition) return actual !== condition.not;
       if (condition.lt !== undefined) return (actual as number) < condition.lt;
       if (condition.lte !== undefined) return (actual as number) <= condition.lte;
     }
