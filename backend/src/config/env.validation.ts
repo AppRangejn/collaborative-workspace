@@ -151,11 +151,38 @@ export function validateEnv(
   });
   const errors = validateSync(validated, { skipMissingProperties: false });
 
-  if (errors.length > 0) {
-    const details = errors
-      .map((e) => `${e.property}: ${Object.values(e.constraints ?? {}).join(', ')}`)
-      .join('\n  ');
-    throw new Error(`Invalid environment configuration:\n  ${details}`);
+  const details = [
+    ...errors.map((e) => `${e.property}: ${Object.values(e.constraints ?? {}).join(', ')}`),
+    ...insecureDeploymentSecrets(validated),
+  ];
+  if (details.length > 0) {
+    throw new Error(`Invalid environment configuration:\n  ${details.join('\n  ')}`);
   }
   return validated;
+}
+
+const DEPLOYMENT_SECRETS = [
+  'JWT_ACCESS_SECRET',
+  'JWT_REFRESH_SECRET',
+  'FRONTEND_REVALIDATE_SECRET',
+  'BILLING_WEBHOOK_SECRET',
+  'S3_SECRET_KEY',
+  'METRICS_TOKEN',
+] as const;
+
+const DEVELOPMENT_SECRET_MARKERS = ['change-me', 'minioadmin', '<'];
+
+export function insecureDeploymentSecrets(env: EnvironmentVariables): string[] {
+  if (env.APP_ENV !== AppEnv.Staging && env.APP_ENV !== AppEnv.Production) return [];
+  const problems: string[] = [];
+  for (const name of DEPLOYMENT_SECRETS) {
+    const value = env[name]?.toLowerCase() ?? '';
+    if (value.startsWith('dev-') || DEVELOPMENT_SECRET_MARKERS.some((marker) => value.includes(marker))) {
+      problems.push(`${name}: the development or template value must be replaced on ${env.APP_ENV}`);
+    }
+  }
+  if (env.JWT_ACCESS_SECRET === env.FRONTEND_REVALIDATE_SECRET || env.JWT_ACCESS_SECRET === env.BILLING_WEBHOOK_SECRET) {
+    problems.push(`JWT_ACCESS_SECRET: must not be reused as another secret on ${env.APP_ENV}`);
+  }
+  return problems;
 }

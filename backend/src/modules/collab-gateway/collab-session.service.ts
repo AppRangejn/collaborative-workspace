@@ -15,6 +15,7 @@ import {
   COLLAB_INBOUND_BYTES_PER_SECOND,
   COLLAB_INBOUND_MESSAGE_BURST,
   COLLAB_INBOUND_MESSAGES_PER_SECOND,
+  COLLAB_MAX_BUFFERED_BYTES,
   COLLAB_MAX_DOCUMENT_BYTES,
   COLLAB_PERSIST_MAX_WAIT_MS,
   COLLAB_PUBLISH_BATCH_MS,
@@ -120,7 +121,16 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   async join(documentId: string, workspaceId: string, connection: CollabConnection): Promise<void> {
     const early: Uint8Array[] = [];
+    let earlyBytes = 0;
     const bufferEarly = (data: Buffer): void => {
+      earlyBytes += data.byteLength;
+      if (early.length >= COLLAB_INBOUND_MESSAGE_BURST || earlyBytes > COLLAB_INBOUND_BYTES_BURST) {
+        connection.socket.off('message', bufferEarly);
+        early.length = 0;
+        this.logger.warn({ event: 'collab.inbound_rate_limited', documentId, userId: connection.userId, phase: 'loading' });
+        connection.socket.close(WS_CLOSE.RATE_LIMITED, 'Too many messages');
+        return;
+      }
       early.push(new Uint8Array(data));
     };
     connection.socket.on('message', bufferEarly);
@@ -702,6 +712,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   private send(connection: CollabConnection, message: Uint8Array): void {
     if (connection.socket.readyState !== OPEN) return;
+    if (connection.socket.bufferedAmount + message.byteLength > COLLAB_MAX_BUFFERED_BYTES) {
+      this.metrics.slowConsumersDropped.inc();
+      this.logger.warn({ event: 'collab.slow_consumer_dropped', userId: connection.userId, buffered: connection.socket.bufferedAmount });
+      connection.socket.terminate();
+      return;
+    }
     connection.socket.send(message, (error) => {
       if (error) connection.socket.close();
     });

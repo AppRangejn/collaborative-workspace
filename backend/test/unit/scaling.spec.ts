@@ -16,6 +16,7 @@ import { QueueWorkersRunner } from '../../src/infrastructure/queue/queue-workers
 import { createCacheRedis } from '../../src/infrastructure/redis/redis.module.js';
 import { readThroughVersionedCache } from '../../src/infrastructure/redis/versioned-cache.js';
 import { RedisThrottlerStorage } from '../../src/infrastructure/throttler/redis-throttler.storage.js';
+import { RefreshTokensCleanupProcessor } from '../../src/modules/auth/refresh-tokens-cleanup.processor.js';
 import { BillingWebhookProcessor } from '../../src/modules/billing/billing-webhook.processor.js';
 import { CollabSessionService } from '../../src/modules/collab-gateway/collab-session.service.js';
 import { CollabGateway } from '../../src/modules/collab-gateway/collab.gateway.js';
@@ -131,17 +132,19 @@ describe('WebSocket handshake rate limit', () => {
     expect([bucket.tryTake(), bucket.tryTake(), bucket.tryTake(), bucket.tryTake()]).toEqual([true, true, true, false]);
   });
 
-  it('a reconnect storm past the burst gets 503 with Retry-After before any token or database work', async () => {
+  it('a reconnect storm past the burst gets 503 with Retry-After before any database work', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     onTestFinished(() => {
       vi.useRealTimers();
     });
-    const verify = vi.fn(() => Promise.resolve(null));
+    let user = 0;
+    const verify = vi.fn(() => Promise.resolve({ user: { id: `u${user++}`, email: 'u@example.com' }, expiresAt: null }));
+    const resolve = vi.fn(() => Promise.resolve(null));
     const metrics = { handshakesThrottled: metric() };
     const gateway = new CollabGateway(
       {} as never,
       { verifyCollabTicket: verify } as never,
-      {} as never,
+      { resolve } as never,
       {} as never,
       {} as never,
       metrics as never,
@@ -154,7 +157,7 @@ describe('WebSocket handshake rate limit', () => {
 
     for (let i = 0; i < COLLAB_HANDSHAKE_BURST + 5; i++) await upgrade(req, socket(), Buffer.alloc(0));
 
-    expect(verify).toHaveBeenCalledTimes(COLLAB_HANDSHAKE_BURST);
+    expect(resolve).toHaveBeenCalledTimes(COLLAB_HANDSHAKE_BURST);
     const throttled = responses.filter((response) => response.startsWith('HTTP/1.1 503'));
     expect(throttled).toHaveLength(5);
     expect(throttled[0]).toContain('Retry-After: 1');
@@ -169,6 +172,7 @@ describe('queue workers run in their own process', () => {
     PageRevalidationProcessor,
     NotificationsProcessor,
     AttachmentsCleanupProcessor,
+    RefreshTokensCleanupProcessor,
   ];
 
   it('no processor starts consuming by itself when the module loads', () => {

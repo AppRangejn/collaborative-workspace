@@ -4,6 +4,7 @@ export const QUEUES = {
   PAGE_REVALIDATION: 'page-revalidation',
   NOTIFICATIONS: 'notifications',
   STORAGE_CLEANUP: 'storage-cleanup',
+  AUTH_CLEANUP: 'auth-cleanup',
 } as const;
 
 export const QUEUE_WORKER_OPTIONS = { autorun: false } as const;
@@ -19,6 +20,7 @@ export const JOBS = {
   NOTIFY_DOCUMENT_SHARED: 'notify-document-shared',
   NOTIFY_WORKSPACE_INVITATION: 'notify-workspace-invitation',
   CLEANUP_STORAGE: 'cleanup-storage',
+  CLEANUP_REFRESH_TOKENS: 'cleanup-refresh-tokens',
 } as const;
 
 export const SEARCH_INDEX_DEBOUNCE_MS = 10_000;

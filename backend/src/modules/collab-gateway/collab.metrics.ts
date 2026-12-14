@@ -10,6 +10,7 @@ export class CollabMetrics {
   readonly updatesRejected: Counter;
   readonly updatesPublished: Counter;
   readonly handshakesThrottled: Counter;
+  readonly slowConsumersDropped: Counter;
   readonly flushes: Counter<'result'>;
   readonly flushDuration: Histogram;
 
@@ -31,6 +32,11 @@ export class CollabMetrics {
     this.handshakesThrottled = new Counter({
       name: 'collab_handshakes_throttled_total',
       help: 'WebSocket handshakes rejected with 503 because of the per-instance rate limit',
+      registers,
+    });
+    this.slowConsumersDropped = new Counter({
+      name: 'collab_slow_consumers_dropped_total',
+      help: 'Connections dropped because they did not read outgoing messages fast enough',
       registers,
     });
     this.flushes = new Counter({

@@ -9,7 +9,10 @@ import { TokenBucket } from '../../common/utils/token-bucket.js';
 import {
   COLLAB_HANDSHAKE_BURST,
   COLLAB_HANDSHAKES_PER_SECOND,
+  COLLAB_MAX_CONNECTIONS_PER_USER,
   COLLAB_MAX_MESSAGE_BYTES,
+  COLLAB_USER_HANDSHAKE_BURST,
+  COLLAB_USER_HANDSHAKES_PER_SECOND,
   COLLAB_WS_PATH,
 } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
@@ -50,6 +53,8 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: COLLAB_MAX_MESSAGE_BYTES });
   private readonly alive = new WeakMap<WebSocket, boolean>();
   private readonly handshakes = new TokenBucket(COLLAB_HANDSHAKES_PER_SECOND, COLLAB_HANDSHAKE_BURST);
+  private readonly userHandshakes = new Map<string, TokenBucket>();
+  private readonly userConnections = new Map<string, number>();
   private heartbeat: NodeJS.Timeout | null = null;
 
   constructor(
@@ -85,14 +90,22 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     const origin = req.headers.origin;
     if (origin && !this.config.corsOrigins.includes(origin)) return rejectUpgrade(socket, 403, 'Forbidden');
 
+    const verified = target.ticket ? await this.tokens.verifyCollabTicket(target.ticket, target.documentId) : null;
+    if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');
+    const { user, expiresAt: tokenExpiresAt } = verified;
+
+    if (!this.takeUserHandshake(user.id)) {
+      this.metrics.handshakesThrottled.inc();
+      return rejectUpgrade(socket, 429, 'Too Many Requests', 'Retry-After: 1\r\n');
+    }
+    if ((this.userConnections.get(user.id) ?? 0) >= COLLAB_MAX_CONNECTIONS_PER_USER) {
+      this.metrics.handshakesThrottled.inc();
+      return rejectUpgrade(socket, 429, 'Too Many Requests', 'Retry-After: 5\r\n');
+    }
     if (!this.handshakes.tryTake()) {
       this.metrics.handshakesThrottled.inc();
       return rejectUpgrade(socket, 503, 'Service Unavailable', `Retry-After: ${this.handshakes.retryAfterSeconds()}\r\n`);
     }
-
-    const verified = target.ticket ? await this.tokens.verifyCollabTicket(target.ticket, target.documentId) : null;
-    if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');
-    const { user, expiresAt: tokenExpiresAt } = verified;
 
     const access = await this.access.resolve({
       userId: user.id,
@@ -107,6 +120,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
       ws.binaryType = 'nodebuffer';
       this.alive.set(ws, true);
       ws.on('pong', () => this.alive.set(ws, true));
+      this.trackConnection(user.id, ws);
       void this.sessions
         .join(target.documentId, access.workspaceId, {
           socket: ws,
@@ -125,7 +139,32 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     });
   }
 
+  private takeUserHandshake(userId: string): boolean {
+    let bucket = this.userHandshakes.get(userId);
+    if (!bucket) {
+      bucket = new TokenBucket(COLLAB_USER_HANDSHAKES_PER_SECOND, COLLAB_USER_HANDSHAKE_BURST);
+      this.userHandshakes.set(userId, bucket);
+    }
+    return bucket.tryTake();
+  }
+
+  private trackConnection(userId: string, ws: WebSocket): void {
+    this.userConnections.set(userId, (this.userConnections.get(userId) ?? 0) + 1);
+    ws.once('close', () => {
+      const left = (this.userConnections.get(userId) ?? 1) - 1;
+      if (left > 0) this.userConnections.set(userId, left);
+      else this.userConnections.delete(userId);
+    });
+  }
+
+  private pruneHandshakeBuckets(): void {
+    for (const [userId, bucket] of this.userHandshakes) {
+      if (bucket.isFull()) this.userHandshakes.delete(userId);
+    }
+  }
+
   private checkHeartbeats(): void {
+    this.pruneHandshakeBuckets();
     for (const ws of this.wss.clients) {
       if (this.alive.get(ws) === false) {
         ws.terminate();
