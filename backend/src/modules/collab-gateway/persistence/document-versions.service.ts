@@ -1,7 +1,13 @@
 import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import * as Y from 'yjs';
 import { AppException, ErrorCode, NotFoundAppException } from '../../../common/exceptions/index.js';
-import { COLLAB_AUTO_SNAPSHOTS_KEPT, YDOC_FIELDS } from '../../../constants/index.js';
+import {
+  COLLAB_AUTO_SNAPSHOTS_KEPT,
+  COLLAB_MANUAL_SNAPSHOTS_KEPT,
+  COLLAB_RESTORE_BACKUPS_KEPT,
+  COLLAB_VERSIONS_LISTED,
+  YDOC_FIELDS,
+} from '../../../constants/index.js';
 import { SnapshotReason } from '../../../generated/prisma/enums.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
 import type { DocumentContent } from '../../documents/content/block.types.js';
@@ -20,6 +26,12 @@ export interface SnapshotSummary {
 }
 
 const RESTORE_ORIGIN = 'restore';
+
+export const SNAPSHOTS_KEPT: Readonly<Record<SnapshotReason, number>> = {
+  [SnapshotReason.AUTO]: COLLAB_AUTO_SNAPSHOTS_KEPT,
+  [SnapshotReason.MANUAL]: COLLAB_MANUAL_SNAPSHOTS_KEPT,
+  [SnapshotReason.BEFORE_RESTORE]: COLLAB_RESTORE_BACKUPS_KEPT,
+};
 
 const unsavedLiveChanges = () =>
   new AppException(
@@ -80,19 +92,40 @@ export class DocumentVersionsService {
       },
       include: { createdBy: { select: { id: true, name: true } } },
     });
-    if (reason === SnapshotReason.AUTO) await this.pruneAutoSnapshots(documentId);
+    await this.pruneSnapshots(documentId, reason);
     this.logger.log({ event: 'collab.snapshot_created', documentId, snapshotId: snapshot.id, reason });
     return snapshot;
   }
 
   async createFromStorage(documentId: string, reason: SnapshotReason, createdById: string | null): Promise<SnapshotSummary> {
     await this.flushLiveSessions(documentId);
+    const unchanged = await this.latestUnchanged(documentId, reason);
+    if (unchanged) return unchanged;
     const { doc } = await this.store.load(documentId);
     try {
       return await this.createSnapshot(documentId, doc, reason, createdById);
     } finally {
       doc.destroy();
     }
+  }
+
+  private async latestUnchanged(documentId: string, reason: SnapshotReason): Promise<SnapshotSummary | null> {
+    const [latest, document] = await Promise.all([
+      this.prisma.documentSnapshot.findFirst({
+        where: { documentId, reason },
+        orderBy: { createdAt: 'desc' },
+        select: {
+          id: true,
+          title: true,
+          reason: true,
+          contentVersion: true,
+          createdAt: true,
+          createdBy: { select: { id: true, name: true } },
+        },
+      }),
+      this.prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: { contentVersion: true } }),
+    ]);
+    return latest && latest.contentVersion === document.contentVersion ? latest : null;
   }
 
   async lastSnapshotAt(documentId: string): Promise<Date | null> {
@@ -108,7 +141,7 @@ export class DocumentVersionsService {
     return this.prisma.documentSnapshot.findMany({
       where: { documentId },
       orderBy: { createdAt: 'desc' },
-      take: 100,
+      take: COLLAB_VERSIONS_LISTED,
       select: {
         id: true,
         title: true,
@@ -172,11 +205,11 @@ export class DocumentVersionsService {
     }
   }
 
-  private async pruneAutoSnapshots(documentId: string): Promise<void> {
+  private async pruneSnapshots(documentId: string, reason: SnapshotReason): Promise<void> {
     const stale = await this.prisma.documentSnapshot.findMany({
-      where: { documentId, reason: SnapshotReason.AUTO },
+      where: { documentId, reason },
       orderBy: { createdAt: 'desc' },
-      skip: COLLAB_AUTO_SNAPSHOTS_KEPT,
+      skip: SNAPSHOTS_KEPT[reason],
       select: { id: true },
     });
     if (stale.length > 0) {

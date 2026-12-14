@@ -2,6 +2,9 @@ import { Injectable, Logger } from '@nestjs/common';
 import {
   PENDING_UPLOAD_TTL_MS,
   STORAGE_CLEANUP_PAGE_SIZE,
+  STORAGE_CONTENT_SCAN_TTL_MS,
+  STORAGE_REFERENCE_CHECKS_PER_RUN,
+  STORAGE_REFERENCE_RECHECK_MS,
   UNREFERENCED_ATTACHMENT_GRACE_MS,
 } from '../../constants/index.js';
 import { AttachmentStatus } from '../../generated/prisma/enums.js';
@@ -14,6 +17,7 @@ import { docFromState, extractDocumentContent } from './content/ydoc-content.js'
 export interface CleanupResult {
   expiredUploads: number;
   orphanUploads: number;
+  checkedAttachments: number;
   removedAttachments: number;
   freedBytes: number;
 }
@@ -45,8 +49,8 @@ export class AttachmentsCleanupService {
   async run(now = Date.now()): Promise<CleanupResult> {
     const expiredUploads = await this.removeExpiredUploads(new Date(now - PENDING_UPLOAD_TTL_MS));
     const orphanUploads = await this.removeOrphanUploads(new Date(now - PENDING_UPLOAD_TTL_MS));
-    const { removed, freedBytes } = await this.removeUnreferenced(new Date(now - UNREFERENCED_ATTACHMENT_GRACE_MS));
-    const result = { expiredUploads, orphanUploads, removedAttachments: removed, freedBytes };
+    const { checked, removed, freedBytes } = await this.removeUnreferenced(new Date(now - UNREFERENCED_ATTACHMENT_GRACE_MS), new Date(now));
+    const result = { expiredUploads, orphanUploads, checkedAttachments: checked, removedAttachments: removed, freedBytes };
     this.logger.log({ event: 'storage.cleanup_finished', ...result });
     return result;
   }
@@ -87,33 +91,54 @@ export class AttachmentsCleanupService {
     return removed;
   }
 
-  private async removeUnreferenced(uploadedBefore: Date): Promise<{ removed: number; freedBytes: number }> {
+  private async removeUnreferenced(
+    uploadedBefore: Date,
+    now: Date,
+  ): Promise<{ checked: number; removed: number; freedBytes: number }> {
+    const checkedBefore = new Date(now.getTime() - STORAGE_REFERENCE_RECHECK_MS);
+    const inContent = new Set<string>();
+    const scannedAt = new Map<string, number>();
+    const snapshotRefs = new Map<string, Set<string>>();
+    let checked = 0;
     let removed = 0;
     let freedBytes = 0;
-    let cursor: string | undefined;
-    for (;;) {
+    while (checked < STORAGE_REFERENCE_CHECKS_PER_RUN) {
       const page: Candidate[] = await this.prisma.attachment.findMany({
-        where: { status: AttachmentStatus.UPLOADED, uploadedAt: { lt: uploadedBefore } },
+        where: {
+          status: AttachmentStatus.UPLOADED,
+          uploadedAt: { lt: uploadedBefore },
+          referenceCheckedAt: { lt: checkedBefore },
+        },
         select: { id: true, workspaceId: true, documentId: true, storageKey: true, sizeBytes: true },
-        orderBy: { id: 'asc' },
-        take: STORAGE_CLEANUP_PAGE_SIZE,
-        ...(cursor && { cursor: { id: cursor }, skip: 1 }),
+        orderBy: [{ referenceCheckedAt: 'asc' }, { id: 'asc' }],
+        take: Math.min(STORAGE_CLEANUP_PAGE_SIZE, STORAGE_REFERENCE_CHECKS_PER_RUN - checked),
       });
       if (page.length === 0) break;
-      cursor = page.at(-1)?.id;
+      checked += page.length;
 
-      const snapshotRefs = new Map<string, Set<string>>();
-      const inContent = await this.referencedInContent([...new Set(page.map((attachment) => attachment.workspaceId))]);
+      const stale = [...new Set(page.map((attachment) => attachment.workspaceId))].filter(
+        (workspaceId) => Date.now() - (scannedAt.get(workspaceId) ?? -Infinity) > STORAGE_CONTENT_SCAN_TTL_MS,
+      );
+      if (stale.length > 0) {
+        for (const id of await this.referencedInContent(stale)) inContent.add(id);
+        for (const workspaceId of stale) scannedAt.set(workspaceId, Date.now());
+      }
+
+      const kept: string[] = [];
       for (const attachment of page) {
-        if (inContent.has(attachment.id) || (await this.referencedInSnapshots(attachment, snapshotRefs))) continue;
-        if (await this.removeAttachment(attachment)) {
+        if (inContent.has(attachment.id) || (await this.referencedInSnapshots(attachment, snapshotRefs))) {
+          kept.push(attachment.id);
+        } else if (await this.removeAttachment(attachment)) {
           removed += 1;
           freedBytes += Number(attachment.sizeBytes);
         }
       }
+      if (kept.length > 0) {
+        await this.prisma.attachment.updateMany({ where: { id: { in: kept } }, data: { referenceCheckedAt: now } });
+      }
       if (page.length < STORAGE_CLEANUP_PAGE_SIZE) break;
     }
-    return { removed, freedBytes };
+    return { checked, removed, freedBytes };
   }
 
   private async referencedInContent(workspaceIds: string[]): Promise<Set<string>> {

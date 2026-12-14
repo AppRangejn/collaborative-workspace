@@ -1,9 +1,11 @@
 import { Controller, Get, HttpCode, HttpStatus, Param, ParseUUIDPipe, Post } from '@nestjs/common';
-import { ApiBearerAuth, ApiCreatedResponse, ApiHeader, ApiOkResponse, ApiTags } from '@nestjs/swagger';
+import { ApiBearerAuth, ApiCreatedResponse, ApiHeader, ApiOkResponse, ApiTags, ApiTooManyRequestsResponse } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import { ShareToken } from '../../common/decorators/share-token.decorator.js';
 import type { AuthUser } from '../../common/types/auth-user.js';
-import { SHARE_TOKEN_HEADER } from '../../constants/index.js';
+import { SHARE_TOKEN_HEADER, THROTTLE } from '../../constants/index.js';
+import { trackByUser } from '../../infrastructure/throttler/throttle-trackers.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
 import { DocumentVersionsService, SnapshotSummary } from '../collab-gateway/persistence/document-versions.service.js';
 import { DocumentAccessService } from './access/document-access.service.js';
@@ -42,7 +44,9 @@ export class VersionsController {
   }
 
   @Post()
+  @Throttle({ default: { ...THROTTLE.VERSION_WRITE, getTracker: trackByUser } })
   @ApiCreatedResponse({ type: VersionDto })
+  @ApiTooManyRequestsResponse({ description: 'Too many versions saved or restored in a short time' })
   async create(
     @CurrentUser() user: AuthUser,
     @Param('documentId', uuid) documentId: string,
@@ -66,6 +70,8 @@ export class VersionsController {
   }
 
   @Post(':versionId/restore')
+  @Throttle({ default: { ...THROTTLE.VERSION_WRITE, getTracker: trackByUser } })
+  @ApiTooManyRequestsResponse({ description: 'Too many versions saved or restored in a short time' })
   @HttpCode(HttpStatus.OK)
   @ApiOkResponse({ type: VersionDto, description: 'The snapshot taken right before restoring' })
   async restore(

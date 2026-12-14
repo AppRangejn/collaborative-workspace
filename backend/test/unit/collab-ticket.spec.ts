@@ -11,7 +11,8 @@ function service() {
   return new AccessTokenService(new JwtService(), { accessSecret: 'a'.repeat(32), accessTtlSeconds: 900 } as never);
 }
 
-const decode = (token: string) => JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as { exp: number; iat: number };
+const decode = (token: string) =>
+  JSON.parse(Buffer.from(token.split('.')[1]!, 'base64url').toString()) as { exp: number; iat: number; jti: string };
 
 describe('collab gateway tickets', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-14T12:00:00Z') }));
@@ -24,7 +25,12 @@ describe('collab gateway tickets', () => {
 
     expect(expiresIn).toBe(COLLAB_TICKET_TTL_SECONDS);
     expect(decode(ticket).exp - decode(ticket).iat).toBe(COLLAB_TICKET_TTL_SECONDS);
-    expect(await tokens.verifyCollabTicket(ticket, DOC)).toEqual({ user, expiresAt: new Date(Math.floor(session.getTime() / 1000) * 1000) });
+    expect(await tokens.verifyCollabTicket(ticket, DOC)).toEqual({
+      user,
+      expiresAt: new Date(Math.floor(session.getTime() / 1000) * 1000),
+      ticketId: decode(ticket).jti,
+      ticketExpiresAt: new Date(decode(ticket).exp * 1000),
+    });
     expect(await tokens.verifyCollabTicket(ticket, OTHER_DOC)).toBeNull();
   });
 
@@ -42,6 +48,21 @@ describe('collab gateway tickets', () => {
     const { ticket } = await tokens.signCollabTicket(user, DOC, new Date(Date.now() + 600_000));
     vi.setSystemTime(Date.now() + (COLLAB_TICKET_TTL_SECONDS + 1) * 1000);
     expect(await tokens.verifyCollabTicket(ticket, DOC)).toBeNull();
+  });
+
+  it('every ticket carries its own id, and a ticket without one is refused', async () => {
+    const tokens = service();
+    const session = new Date(Date.now() + 600_000);
+    const first = await tokens.signCollabTicket(user, DOC, session);
+    const second = await tokens.signCollabTicket(user, DOC, session);
+    expect(decode(first.ticket).jti).toMatch(/^[0-9a-f-]{36}$/);
+    expect(decode(first.ticket).jti).not.toBe(decode(second.ticket).jti);
+
+    const withoutId = await new JwtService().signAsync(
+      { sub: user.id, email: user.email, typ: 'collab', doc: DOC, sexp: Math.floor(session.getTime() / 1000) },
+      { secret: 'a'.repeat(32), expiresIn: COLLAB_TICKET_TTL_SECONDS, algorithm: 'HS256' },
+    );
+    expect(await tokens.verifyCollabTicket(withoutId, DOC)).toBeNull();
   });
 
   it('a ticket never outlives the session it was issued from', async () => {

@@ -7,7 +7,7 @@ import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { AuthTokensDto } from './dto/auth-tokens.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
-import { toUserDto, UserDto } from './dto/user.dto.js';
+import { publicUserSelect, toUserDto, UserDto } from './dto/user.dto.js';
 import { LoginAttemptsService } from './login-attempts.service.js';
 import { RefreshContext, RefreshTokenService } from './refresh-token.service.js';
 import { AccessTokenService, type IssuedCollabTicket } from './tokens/access-token.service.js';
@@ -31,7 +31,7 @@ export class AuthService {
     const passwordHash = await argon2.hash(dto.password, { type: argon2.argon2id });
 
     try {
-      const user = await this.prisma.user.create({ data: { email, name: dto.name, passwordHash } });
+      const user = await this.prisma.user.create({ data: { email, name: dto.name, passwordHash }, select: publicUserSelect });
       this.logger.log({ event: 'auth.registered', userId: user.id });
       return this.issueTokens(user, context);
     } catch (error) {
@@ -45,7 +45,7 @@ export class AuthService {
   async login(dto: LoginDto, context: RefreshContext): Promise<AuthTokensDto> {
     const email = normalizeEmail(dto.email);
     await this.loginAttempts.assertAllowed(email);
-    const user = await this.prisma.user.findUnique({ where: { email } });
+    const user = await this.prisma.user.findUnique({ where: { email }, select: { ...publicUserSelect, passwordHash: true } });
     const valid = user
       ? await argon2.verify(user.passwordHash, dto.password)
       : await argon2.verify(await this.dummyHash, dto.password).then(() => false);
@@ -61,7 +61,7 @@ export class AuthService {
 
   async refresh(refreshToken: string, context: RefreshContext): Promise<AuthTokensDto> {
     const rotated = await this.refreshTokens.rotate(refreshToken, context);
-    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: rotated.userId } });
+    const user = await this.prisma.user.findUniqueOrThrow({ where: { id: rotated.userId }, select: publicUserSelect });
     return {
       accessToken: await this.accessTokens.sign(user),
       accessTokenExpiresIn: this.accessTokens.ttlSeconds,
@@ -83,7 +83,7 @@ export class AuthService {
   }
 
   async me(userId: string): Promise<UserDto> {
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({ where: { id: userId }, select: publicUserSelect });
     if (!user) throw new NotFoundAppException('User');
     return toUserDto(user);
   }

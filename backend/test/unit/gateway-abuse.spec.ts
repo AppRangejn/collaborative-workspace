@@ -8,6 +8,7 @@ import {
   COLLAB_INBOUND_MESSAGE_BURST,
   COLLAB_MAX_BUFFERED_BYTES,
   COLLAB_MAX_CONNECTIONS_PER_USER,
+  COLLAB_TICKET_CLOCK_SKEW_MS,
   COLLAB_USER_HANDSHAKE_BURST,
   REFRESH_TOKEN_CLEANUP_BATCH,
   REFRESH_TOKEN_CLEANUP_MAX_BATCHES,
@@ -16,6 +17,7 @@ import {
 import { RefreshTokensCleanupService } from '../../src/modules/auth/refresh-tokens-cleanup.processor.js';
 import { CollabSessionService } from '../../src/modules/collab-gateway/collab-session.service.js';
 import { CollabGateway } from '../../src/modules/collab-gateway/collab.gateway.js';
+import { fakeTicketStore, freshTicket } from './support/fake-ticket-store.js';
 
 const DOC = '0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e5f';
 const metric = () => ({ inc: vi.fn(), dec: () => undefined, set: () => undefined, startTimer: () => () => undefined });
@@ -26,7 +28,8 @@ afterEach(() => {
 
 function gateway(verify: (ticket: string) => Promise<unknown>) {
   const resolve = vi.fn(() => Promise.resolve(null));
-  const metrics = { handshakesThrottled: metric() };
+  const metrics = { handshakesThrottled: metric(), ticketsReplayed: metric() };
+  const tickets = fakeTicketStore();
   const instance = new CollabGateway(
     {} as never,
     { verifyCollabTicket: vi.fn(verify) } as never,
@@ -35,6 +38,7 @@ function gateway(verify: (ticket: string) => Promise<unknown>) {
     {} as never,
     metrics as never,
     { corsOrigins: [] } as never,
+    tickets as never,
   );
   const responses: string[] = [];
   const handle = (instance as unknown as { handleUpgrade(req: unknown, socket: unknown, head: Buffer): Promise<void> }).handleUpgrade.bind(instance);
@@ -48,11 +52,10 @@ function gateway(verify: (ticket: string) => Promise<unknown>) {
     responses.push(response);
     return response;
   };
-  return { instance, upgrade, resolve, responses };
+  return { instance, upgrade, resolve, responses, metrics, tickets };
 }
 
-const asUser = (ticket: string) =>
-  Promise.resolve(ticket.startsWith('valid-') ? { user: { id: ticket.slice(6), email: 'x@example.com' }, expiresAt: null } : null);
+const asUser = (ticket: string) => Promise.resolve(ticket.startsWith('valid-') ? freshTicket(ticket.slice(6)) : null);
 
 describe('collab handshake limits', () => {
   it('handshakes with forged tickets do not use up the shared budget of real users', async () => {
@@ -74,6 +77,24 @@ describe('collab handshake limits', () => {
 
     await upgrade('valid-bob');
     expect(resolve).toHaveBeenCalledTimes(COLLAB_USER_HANDSHAKE_BURST + 1);
+  });
+
+  it('a ticket opens one socket only, and replaying it neither reaches the database nor uses up its owner\'s budget', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const stolen = freshTicket('alice');
+    const { upgrade, resolve, metrics, tickets } = gateway((ticket) => Promise.resolve(ticket === 'stolen' ? stolen : freshTicket('alice')));
+
+    await upgrade('stolen');
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(tickets.set).toHaveBeenCalledWith(`collab:ticket-used:${stolen.ticketId}`, '1', 'PX', 60_000 + COLLAB_TICKET_CLOCK_SKEW_MS, 'NX');
+
+    for (let i = 0; i < COLLAB_USER_HANDSHAKE_BURST * 2; i++) expect(await upgrade('stolen')).toMatch(/^HTTP\/1.1 401/);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(metrics.ticketsReplayed.inc).toHaveBeenCalledTimes(COLLAB_USER_HANDSHAKE_BURST * 2);
+    expect(metrics.handshakesThrottled.inc).not.toHaveBeenCalled();
+
+    await upgrade('fresh');
+    expect(resolve).toHaveBeenCalledTimes(2);
   });
 
   it('a user cannot hold more open sockets than the per-user cap', async () => {

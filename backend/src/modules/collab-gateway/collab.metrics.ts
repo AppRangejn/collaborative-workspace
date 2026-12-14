@@ -11,6 +11,7 @@ export class CollabMetrics {
   readonly updatesPublished: Counter;
   readonly handshakesThrottled: Counter;
   readonly slowConsumersDropped: Counter;
+  readonly ticketsReplayed: Counter;
   readonly flushes: Counter<'result'>;
   readonly flushDuration: Histogram;
 
@@ -37,6 +38,11 @@ export class CollabMetrics {
     this.slowConsumersDropped = new Counter({
       name: 'collab_slow_consumers_dropped_total',
       help: 'Connections dropped because they did not read outgoing messages fast enough',
+      registers,
+    });
+    this.ticketsReplayed = new Counter({
+      name: 'collab_tickets_replayed_total',
+      help: 'WebSocket handshakes rejected because their collab ticket had already been used',
       registers,
     });
     this.flushes = new Counter({

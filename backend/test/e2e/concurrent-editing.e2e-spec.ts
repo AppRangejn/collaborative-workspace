@@ -55,7 +55,7 @@ describe('two clients edit the same document concurrently', () => {
     a.doc.getText('title').insert(0, 'Our ');
     appendParagraph(a.doc, 'p-alice', 'alice only');
     appendParagraph(b.doc, 'p-bob', 'bob only');
-    b.provider.connect();
+    b.reconnect();
 
     await waitFor(converged, { message: 'state vectors converge', timeoutMs: 15_000 });
     await waitFor(() => documentText(a.doc) === documentText(b.doc), { message: 'equal content' });
@@ -82,11 +82,9 @@ describe('two clients edit the same document concurrently', () => {
 
   it('re-delivering the same updates on reconnect does not duplicate content', async () => {
     const before = documentText(a.doc);
-    b.provider.disconnect();
-    b.provider.connect();
+    b.reconnect();
     await b.synced();
-    a.provider.disconnect();
-    a.provider.connect();
+    a.reconnect();
     await a.synced();
     await waitFor(converged, { message: 'converge after reconnects' });
     expect(documentText(a.doc)).toBe(before);

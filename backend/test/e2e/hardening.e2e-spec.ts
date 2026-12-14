@@ -65,6 +65,21 @@ describe('hardening against the review findings', () => {
     expect(statuses[10]).toBe(429);
   });
 
+  it('saving versions is limited per user and saving again without edits adds no new version', async () => {
+    const workspace = await createWorkspace(owner, 'Versions');
+    const document = await createDocument(owner, workspace.id, 'Versioned');
+    const url = `${stack.apiUrl}/api/v1/documents/${document.id}/versions`;
+    const auth = { authorization: `Bearer ${owner.token}` };
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i++) statuses.push(await postFrom(url, {}, auth));
+    expect(statuses.slice(0, 10).every((status) => status === 201)).toBe(true);
+    expect(statuses[10]).toBe(429);
+
+    const versions = await owner.http.get<Array<{ reason: string }>>(`/documents/${document.id}/versions`);
+    expect(versions.status).toBe(200);
+    expect(versions.body.filter((version) => version.reason === 'MANUAL')).toHaveLength(1);
+  });
+
   it('restoring a page tree from the trash cannot push the workspace over its document limit', async () => {
     const user = await registerUser(stack.http, 'Restorer');
     const workspace = await createWorkspace(user, 'Limits');

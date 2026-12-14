@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { AuthService } from '../../src/modules/auth/auth.service.js';
 import { CommentsService } from '../../src/modules/comments/comments.service.js';
 import { DocumentsService } from '../../src/modules/documents/documents.service.js';
+import { SharingService } from '../../src/modules/documents/sharing.service.js';
+import { WorkspacesService } from '../../src/modules/workspaces/workspaces.service.js';
 
 const DOC = 'doc-1';
 
@@ -71,5 +74,73 @@ describe('document lists read only the columns they show', () => {
     expect(select).toBeDefined();
     expect(select).not.toHaveProperty('contentText');
     expect(select).not.toHaveProperty('contentBlocks');
+  });
+});
+
+describe('user rows are read without the password hash wherever it is not needed', () => {
+  const person = { id: 'u2', email: 'u2@example.com', name: 'U2', avatarUrl: null };
+  const publicFields = ['avatarUrl', 'email', 'id', 'name'];
+
+  it('the member list and a role change read only public user fields', async () => {
+    const findMany = vi.fn((_args: { include: { user: { select: Record<string, boolean> } } }) =>
+      Promise.resolve([{ user: person, role: 'EDITOR', joinedAt: new Date() }]),
+    );
+    const update = vi.fn((_args: { include: { user: { select: Record<string, boolean> } } }) =>
+      Promise.resolve({ user: person, role: 'VIEWER', joinedAt: new Date() }),
+    );
+    const prisma = {
+      workspaceMember: { findMany, update, findUnique: () => Promise.resolve({ role: 'EDITOR' }) },
+    };
+    const access = { requireMember: () => Promise.resolve('OWNER'), requireRole: () => Promise.resolve('OWNER') };
+    const service = new WorkspacesService(prisma as never, access as never, { publish: () => Promise.resolve() } as never, {} as never, {} as never);
+
+    await service.listMembers('u1', 'ws-1');
+    await service.updateMemberRole('u1', 'ws-1', 'u2', { role: 'VIEWER' } as never);
+
+    expect(Object.keys(findMany.mock.calls[0]![0].include.user.select).sort()).toEqual(publicFields);
+    expect(Object.keys(update.mock.calls[0]![0].include.user.select).sort()).toEqual(publicFields);
+  });
+
+  it('the share list and sharing by email read only public user fields', async () => {
+    const findMany = vi.fn((_args: { include: { user: { select: Record<string, boolean> } } }) =>
+      Promise.resolve([{ user: person, level: 'VIEW', createdAt: new Date() }]),
+    );
+    const findUnique = vi.fn((_args: { select: Record<string, boolean> }) => Promise.resolve(person));
+    const prisma = {
+      documentShare: { findMany, upsert: () => Promise.resolve({ level: 'VIEW', createdAt: new Date() }) },
+      user: { findUnique },
+    };
+    const access = { require: () => Promise.resolve({ workspaceId: 'ws-1' }) };
+    const service = new SharingService(
+      prisma as never,
+      access as never,
+      { publish: () => Promise.resolve() } as never,
+      { getId: () => 'corr' } as never,
+      { add: () => Promise.resolve() } as never,
+      {} as never,
+    );
+
+    await service.listShares('u1', 'doc-1');
+    await service.upsertShare('u1', 'doc-1', { email: person.email, level: 'VIEW' } as never);
+
+    expect(Object.keys(findMany.mock.calls[0]![0].include.user.select).sort()).toEqual(publicFields);
+    expect(Object.keys(findUnique.mock.calls[0]![0].select).sort()).toEqual(publicFields);
+  });
+
+  it('refreshing tokens and reading the profile do not load the password hash', async () => {
+    const findUnique = vi.fn((_args: { select: Record<string, boolean> }) => Promise.resolve(person));
+    const findUniqueOrThrow = vi.fn((_args: { select: Record<string, boolean> }) => Promise.resolve(person));
+    const service = new AuthService(
+      { user: { findUnique, findUniqueOrThrow } } as never,
+      { sign: () => Promise.resolve('access'), ttlSeconds: 900 } as never,
+      { rotate: () => Promise.resolve({ userId: person.id, token: 'refresh', expiresAt: new Date() }) } as never,
+      {} as never,
+    );
+
+    await service.refresh('refresh', {} as never);
+    await service.me(person.id);
+
+    expect(Object.keys(findUniqueOrThrow.mock.calls[0]![0].select).sort()).toEqual(publicFields);
+    expect(Object.keys(findUnique.mock.calls[0]![0].select).sort()).toEqual(publicFields);
   });
 });

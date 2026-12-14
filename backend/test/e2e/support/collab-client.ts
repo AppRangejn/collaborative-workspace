@@ -10,6 +10,7 @@ export interface CollabClient {
   provider: WebsocketProvider;
   closeCodes: number[];
   synced(): Promise<void>;
+  reconnect(accessToken?: string): void;
   destroy(): void;
 }
 
@@ -23,6 +24,9 @@ export async function collabTicket(accessToken: string, documentId: string): Pro
 export function connectCollab(collabUrl: string, documentId: string, token: string, shareToken?: string): CollabClient {
   const doc = new Y.Doc();
   const closeCodes: number[] = [];
+  let accessToken = token;
+  let destroyed = false;
+  let retry: NodeJS.Timeout | null = null;
   const provider = new WebsocketProvider(collabUrl, documentId, doc, {
     params: shareToken ? { share: shareToken } : {},
     WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
@@ -30,13 +34,29 @@ export function connectCollab(collabUrl: string, documentId: string, token: stri
     maxBackoffTime: 200,
     connect: false,
   });
-  void collabTicket(token, documentId).then((ticket) => {
-    provider.params = { ...provider.params, ticket };
-    provider.connect();
-  });
+  const connectWithTicket = () => {
+    void collabTicket(accessToken, documentId).then(
+      (ticket) => {
+        if (destroyed) return;
+        provider.params = { ...provider.params, ticket };
+        provider.connect();
+      },
+      () => undefined,
+    );
+  };
+  const cancelRetry = () => {
+    if (retry) clearTimeout(retry);
+    retry = null;
+  };
   provider.on('connection-close', (event: CloseEvent | null) => {
     if (event) closeCodes.push(event.code);
+    if (destroyed || !provider.shouldConnect) return;
+    if (event && !provider.shouldReconnect(event, provider)) return;
+    provider.shouldConnect = false;
+    cancelRetry();
+    retry = setTimeout(connectWithTicket, 100);
   });
+  connectWithTicket();
   return {
     doc,
     provider,
@@ -44,7 +64,15 @@ export function connectCollab(collabUrl: string, documentId: string, token: stri
     async synced() {
       await waitFor(() => provider.synced, { message: `sync of ${documentId}` });
     },
+    reconnect(nextToken?: string) {
+      if (nextToken) accessToken = nextToken;
+      cancelRetry();
+      provider.disconnect();
+      connectWithTicket();
+    },
     destroy() {
+      destroyed = true;
+      cancelRetry();
       provider.destroy();
       doc.destroy();
     },

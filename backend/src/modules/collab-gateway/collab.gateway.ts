@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, OnApplicationBootstrap, OnModuleDestroy } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import { HttpAdapterHost } from '@nestjs/core';
+import { Redis } from 'ioredis';
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
@@ -11,12 +12,15 @@ import {
   COLLAB_HANDSHAKES_PER_SECOND,
   COLLAB_MAX_CONNECTIONS_PER_USER,
   COLLAB_MAX_MESSAGE_BYTES,
+  COLLAB_TICKET_CLOCK_SKEW_MS,
   COLLAB_USER_HANDSHAKE_BURST,
   COLLAB_USER_HANDSHAKES_PER_SECOND,
   COLLAB_WS_PATH,
+  REDIS_CLIENT,
+  usedCollabTicketKey,
 } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { AccessTokenService } from '../auth/tokens/access-token.service.js';
+import { AccessTokenService, type VerifiedCollabTicket } from '../auth/tokens/access-token.service.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import { CollabSessionService } from './collab-session.service.js';
 import { CollabMetrics } from './collab.metrics.js';
@@ -65,6 +69,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly prisma: PrismaService,
     private readonly metrics: CollabMetrics,
     @Inject(appConfig.KEY) private readonly config: ConfigType<typeof appConfig>,
+    @Inject(REDIS_CLIENT) private readonly redis: Redis,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -83,6 +88,15 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     this.wss.close();
   }
 
+  private async spendTicket(ticket: VerifiedCollabTicket): Promise<boolean> {
+    const lifetimeMs = Math.max(ticket.ticketExpiresAt.getTime() - Date.now(), 0) + COLLAB_TICKET_CLOCK_SKEW_MS;
+    const stored = await this.redis.set(usedCollabTicketKey(ticket.ticketId), '1', 'PX', lifetimeMs, 'NX');
+    if (stored === 'OK') return true;
+    this.metrics.ticketsReplayed.inc();
+    this.logger.warn({ event: 'collab.ticket_replayed', userId: ticket.user.id });
+    return false;
+  }
+
   private async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     const target = parseUpgradeTarget(req.url);
     if (!target) return rejectUpgrade(socket, 404, 'Not Found');
@@ -91,7 +105,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     if (origin && !this.config.corsOrigins.includes(origin)) return rejectUpgrade(socket, 403, 'Forbidden');
 
     const verified = target.ticket ? await this.tokens.verifyCollabTicket(target.ticket, target.documentId) : null;
-    if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');
+    if (!verified || !(await this.spendTicket(verified))) return rejectUpgrade(socket, 401, 'Unauthorized');
     const { user, expiresAt: tokenExpiresAt } = verified;
 
     if (!this.takeUserHandshake(user.id)) {

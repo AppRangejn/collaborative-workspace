@@ -9,7 +9,7 @@ import { generateOpaqueToken, sha256Hex } from '../../common/utils/crypto.util.j
 import { normalizeEmail } from '../../common/utils/normalize.util.js';
 import { JOBS, QUEUES } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { toUserDto } from '../auth/dto/user.dto.js';
+import { publicUserSelect, toUserDto } from '../auth/dto/user.dto.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import type { DocumentSharedJob } from '../notifications/jobs/notification-jobs.js';
 import { DocumentAccessService } from './access/document-access.service.js';
@@ -44,7 +44,7 @@ export class SharingService {
     await this.access.require({ userId, documentId }, 'manage');
     const shares = await this.prisma.documentShare.findMany({
       where: { documentId },
-      include: { user: true },
+      include: { user: { select: publicUserSelect } },
       orderBy: { createdAt: 'asc' },
     });
     return shares.map((s) => ({ user: toUserDto(s.user), level: s.level, createdAt: s.createdAt.toISOString() }));
@@ -52,7 +52,7 @@ export class SharingService {
 
   async upsertShare(actorId: string, documentId: string, dto: UpsertShareDto): Promise<ShareDto> {
     const access = await this.access.require({ userId: actorId, documentId }, 'manage');
-    const user = await this.prisma.user.findUnique({ where: { email: normalizeEmail(dto.email) } });
+    const user = await this.prisma.user.findUnique({ where: { email: normalizeEmail(dto.email) }, select: publicUserSelect });
     if (!user) throw new NotFoundAppException('User with this email');
     if (user.id === actorId) {
       throw new AppException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.Conflict, 'You cannot share a page with yourself');

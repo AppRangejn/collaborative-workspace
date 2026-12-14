@@ -1,4 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import type { Prisma } from '../../../generated/prisma/client.js';
 
 export class UserDto {
   @ApiProperty({ format: 'uuid' })
@@ -20,3 +21,5 @@ export const toUserDto = (user: {
   name: string;
   avatarUrl: string | null;
 }): UserDto => ({ id: user.id, email: user.email, name: user.name, avatarUrl: user.avatarUrl });
+
+export const publicUserSelect = { id: true, email: true, name: true, avatarUrl: true } satisfies Prisma.UserSelect;

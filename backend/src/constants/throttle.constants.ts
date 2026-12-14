@@ -6,6 +6,7 @@ export const THROTTLE = {
   SHARE_BY_EMAIL: { ttl: 60_000, limit: 30 },
   SEARCH: { ttl: 60_000, limit: 60 },
   COLLAB_TICKET: { ttl: 60_000, limit: 120 },
+  VERSION_WRITE: { ttl: 60_000, limit: 10 },
 } as const;
 
 export const LOGIN_LIMITS = {

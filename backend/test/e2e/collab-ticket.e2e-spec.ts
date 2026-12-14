@@ -45,12 +45,35 @@ describe('the collab gateway accepts only short-lived tickets issued for one doc
 
   const issue = (documentId: string) => owner.http.post<TicketBody>('/auth/collab-ticket', { documentId });
 
+  const handshake = (documentId: string, ticket: string) =>
+    new Promise<number>((resolve) => {
+      const socket = new WebSocket(`${stack.collabUrl}/${documentId}?ticket=${encodeURIComponent(ticket)}`);
+      socket.on('open', () => {
+        resolve(101);
+        socket.close();
+      });
+      socket.on('unexpected-response', (_request, response) => {
+        resolve(response.statusCode ?? 0);
+        socket.terminate();
+      });
+      socket.on('error', () => resolve(0));
+    });
+
   it('a ticket from the API opens its document', async () => {
     const response = await issue(first.id);
     expect(response.status).toBe(200);
     expect(response.body.expiresIn).toBeLessThanOrEqual(60);
     const provider = open(first.id, { ticket: response.body.ticket });
     await waitFor(() => provider.synced, { message: 'sync with a ticket' });
+  });
+
+  it('a ticket opens one socket only, so a copied ticket cannot open a second one', async () => {
+    const { body } = await issue(first.id);
+    expect(await handshake(first.id, body.ticket)).toBe(101);
+    expect(await handshake(first.id, body.ticket)).toBe(401);
+
+    const fresh = await issue(first.id);
+    expect(await handshake(first.id, fresh.body.ticket)).toBe(101);
   });
 
   it('an access token no longer opens the socket', async () => {

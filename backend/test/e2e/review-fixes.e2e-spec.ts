@@ -1,6 +1,6 @@
 import { JwtService } from '@nestjs/jwt';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { appendParagraph, collabTicket, connectCollab, documentText, type CollabClient } from './support/collab-client.js';
+import { appendParagraph, connectCollab, documentText, type CollabClient } from './support/collab-client.js';
 import { createDocument, createWorkspace, type DocumentBody } from './support/fixtures.js';
 import type { ApiError } from './support/http-client.js';
 import { startTestStack, type TestStack } from './support/test-app.js';
@@ -62,7 +62,7 @@ describe('fixes from the pre-submission review', () => {
     await client.synced();
 
     await waitFor(() => client.closeCodes.includes(4001), { timeoutMs: 6_000, message: 'token expiry close' });
-    client.provider.params = { ticket: await collabTicket(owner.token, document.id) };
+    client.reconnect(owner.token);
     await waitFor(() => client.provider.synced, { timeoutMs: 10_000, message: 'resync with a fresh token' });
     appendParagraph(client.doc, 'after-expiry', 'written after reconnect');
 

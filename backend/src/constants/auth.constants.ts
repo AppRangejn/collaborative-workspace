@@ -7,6 +7,8 @@ export const OPAQUE_TOKEN_BYTES = 32;
 export const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const REFRESH_REUSE_GRACE_MS = 10_000;
 export const COLLAB_TICKET_TTL_SECONDS = 60;
+export const COLLAB_TICKET_CLOCK_SKEW_MS = 5_000;
+export const usedCollabTicketKey = (ticketId: string): string => `collab:ticket-used:${ticketId}`;
 export const REFRESH_TOKEN_CLEANUP_EVERY_MS = 60 * 60 * 1000;
 export const REFRESH_TOKEN_CLEANUP_BATCH = 5_000;
 export const REFRESH_TOKEN_CLEANUP_MAX_BATCHES = 20;

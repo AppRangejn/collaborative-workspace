@@ -2,7 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ForbiddenAppException, NotFoundAppException } from '../../common/exceptions/index.js';
 import { PlanCode, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { toUserDto } from '../auth/dto/user.dto.js';
+import { publicUserSelect, toUserDto } from '../auth/dto/user.dto.js';
 import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
@@ -103,7 +103,7 @@ export class WorkspacesService {
     await this.access.requireMember(userId, workspaceId);
     const members = await this.prisma.workspaceMember.findMany({
       where: { workspaceId },
-      include: { user: true },
+      include: { user: { select: publicUserSelect } },
       orderBy: { joinedAt: 'asc' },
     });
     return members.map((m) => ({ user: toUserDto(m.user), role: m.role, joinedAt: m.joinedAt.toISOString() }));
@@ -126,7 +126,7 @@ export class WorkspacesService {
     const updated = await this.prisma.workspaceMember.update({
       where: { workspaceId_userId: { workspaceId, userId: memberId } },
       data: { role: dto.role },
-      include: { user: true },
+      include: { user: { select: publicUserSelect } },
     });
     await this.collabBus.publish({ type: 'access-changed', workspaceId, userIds: [memberId] });
     this.logger.log({ event: 'workspace.member_role_changed', workspaceId, memberId, role: dto.role, actorId });

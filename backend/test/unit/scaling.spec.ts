@@ -27,6 +27,7 @@ import { PageRevalidationProcessor } from '../../src/modules/documents/page-reva
 import { PublicationService } from '../../src/modules/documents/publication.service.js';
 import { NotificationsProcessor } from '../../src/modules/notifications/notifications.processor.js';
 import { SearchIndexProcessor } from '../../src/modules/search-sync/search-index.processor.js';
+import { fakeTicketStore, freshTicket } from './support/fake-ticket-store.js';
 
 const metric = () => ({ inc: vi.fn(), dec: () => undefined, set: () => undefined, startTimer: () => () => undefined });
 
@@ -138,9 +139,9 @@ describe('WebSocket handshake rate limit', () => {
       vi.useRealTimers();
     });
     let user = 0;
-    const verify = vi.fn(() => Promise.resolve({ user: { id: `u${user++}`, email: 'u@example.com' }, expiresAt: null }));
+    const verify = vi.fn(() => Promise.resolve(freshTicket(`u${user++}`)));
     const resolve = vi.fn(() => Promise.resolve(null));
-    const metrics = { handshakesThrottled: metric() };
+    const metrics = { handshakesThrottled: metric(), ticketsReplayed: metric() };
     const gateway = new CollabGateway(
       {} as never,
       { verifyCollabTicket: verify } as never,
@@ -149,6 +150,7 @@ describe('WebSocket handshake rate limit', () => {
       {} as never,
       metrics as never,
       { corsOrigins: [] } as never,
+      fakeTicketStore() as never,
     );
     const responses: string[] = [];
     const upgrade = (gateway as unknown as { handleUpgrade(req: unknown, socket: unknown, head: Buffer): Promise<void> }).handleUpgrade.bind(gateway);

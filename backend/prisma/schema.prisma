@@ -419,17 +419,18 @@ model Notification {
 }
 
 model Attachment {
-  id           String           @id @default(uuid(7)) @db.Uuid
-  workspaceId  String           @map("workspace_id") @db.Uuid
-  documentId   String           @map("document_id") @db.Uuid
-  uploadedById String?          @map("uploaded_by_id") @db.Uuid
-  storageKey   String           @unique @map("storage_key") @db.VarChar(512)
-  fileName     String           @map("file_name") @db.VarChar(255)
-  mimeType     String           @map("mime_type") @db.VarChar(100)
-  sizeBytes    BigInt           @map("size_bytes")
-  status       AttachmentStatus @default(PENDING)
-  createdAt    DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
-  uploadedAt   DateTime?        @map("uploaded_at") @db.Timestamptz(3)
+  id                 String           @id @default(uuid(7)) @db.Uuid
+  workspaceId        String           @map("workspace_id") @db.Uuid
+  documentId         String           @map("document_id") @db.Uuid
+  uploadedById       String?          @map("uploaded_by_id") @db.Uuid
+  storageKey         String           @unique @map("storage_key") @db.VarChar(512)
+  fileName           String           @map("file_name") @db.VarChar(255)
+  mimeType           String           @map("mime_type") @db.VarChar(100)
+  sizeBytes          BigInt           @map("size_bytes")
+  status             AttachmentStatus @default(PENDING)
+  createdAt          DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  uploadedAt         DateTime?        @map("uploaded_at") @db.Timestamptz(3)
+  referenceCheckedAt DateTime         @default(now()) @map("reference_checked_at") @db.Timestamptz(3)
 
   workspace  Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   document   Document  @relation(fields: [documentId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
@@ -437,6 +438,7 @@ model Attachment {
 
   @@index([documentId])
   @@index([workspaceId, status])
+  @@index([status, referenceCheckedAt])
   @@map("attachments")
 }
 
