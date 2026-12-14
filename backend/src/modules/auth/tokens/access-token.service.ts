@@ -8,6 +8,12 @@ interface AccessTokenPayload {
   sub: string;
   email: string;
   typ: 'access';
+  exp?: number;
+}
+
+export interface VerifiedAccessToken {
+  user: AuthUser;
+  expiresAt: Date | null;
 }
 
 @Injectable()
@@ -31,13 +37,20 @@ export class AccessTokenService {
   }
 
   async verify(token: string): Promise<AuthUser | null> {
+    return (await this.verifyWithExpiry(token))?.user ?? null;
+  }
+
+  async verifyWithExpiry(token: string): Promise<VerifiedAccessToken | null> {
     try {
       const payload = await this.jwt.verifyAsync<AccessTokenPayload>(token, {
         secret: this.config.accessSecret,
         algorithms: ['HS256'],
       });
       if (payload.typ !== 'access' || typeof payload.sub !== 'string') return null;
-      return { id: payload.sub, email: payload.email };
+      return {
+        user: { id: payload.sub, email: payload.email },
+        expiresAt: typeof payload.exp === 'number' ? new Date(payload.exp * 1000) : null,
+      };
     } catch {
       return null;
     }

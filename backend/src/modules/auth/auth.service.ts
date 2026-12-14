@@ -8,6 +8,7 @@ import { AuthTokensDto } from './dto/auth-tokens.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
 import { toUserDto, UserDto } from './dto/user.dto.js';
+import { LoginAttemptsService } from './login-attempts.service.js';
 import { RefreshContext, RefreshTokenService } from './refresh-token.service.js';
 import { AccessTokenService } from './tokens/access-token.service.js';
 
@@ -22,6 +23,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly accessTokens: AccessTokenService,
     private readonly refreshTokens: RefreshTokenService,
+    private readonly loginAttempts: LoginAttemptsService,
   ) {}
 
   async register(dto: RegisterDto, context: RefreshContext): Promise<AuthTokensDto> {
@@ -41,15 +43,19 @@ export class AuthService {
   }
 
   async login(dto: LoginDto, context: RefreshContext): Promise<AuthTokensDto> {
-    const user = await this.prisma.user.findUnique({ where: { email: normalizeEmail(dto.email) } });
+    const email = normalizeEmail(dto.email);
+    await this.loginAttempts.assertAllowed(email);
+    const user = await this.prisma.user.findUnique({ where: { email } });
     const valid = user
       ? await argon2.verify(user.passwordHash, dto.password)
       : await argon2.verify(await this.dummyHash, dto.password).then(() => false);
 
     if (!user || !valid) {
+      await this.loginAttempts.recordFailure(email);
       this.logger.warn({ event: 'auth.login_failed' });
       throw new AppException(HttpStatus.UNAUTHORIZED, ErrorCode.InvalidCredentials, 'Invalid email or password');
     }
+    await this.loginAttempts.recordSuccess(email);
     return this.issueTokens(user, context);
   }
 
