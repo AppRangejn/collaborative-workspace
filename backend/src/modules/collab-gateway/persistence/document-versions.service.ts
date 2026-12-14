@@ -1,6 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger } from '@nestjs/common';
 import * as Y from 'yjs';
-import { NotFoundAppException } from '../../../common/exceptions/index.js';
+import { AppException, ErrorCode, NotFoundAppException } from '../../../common/exceptions/index.js';
 import { COLLAB_AUTO_SNAPSHOTS_KEPT, YDOC_FIELDS } from '../../../constants/index.js';
 import { SnapshotReason } from '../../../generated/prisma/enums.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
@@ -20,6 +20,13 @@ export interface SnapshotSummary {
 }
 
 const RESTORE_ORIGIN = 'restore';
+
+const unsavedLiveChanges = () =>
+  new AppException(
+    HttpStatus.SERVICE_UNAVAILABLE,
+    ErrorCode.ServiceUnavailable,
+    'Recent edits of this page could not be saved yet. Try again in a few seconds.',
+  );
 
 export function buildRestoreUpdate(current: Y.Doc, target: Y.Doc): Uint8Array {
   const before = Y.encodeStateVector(current);
@@ -79,7 +86,7 @@ export class DocumentVersionsService {
   }
 
   async createFromStorage(documentId: string, reason: SnapshotReason, createdById: string | null): Promise<SnapshotSummary> {
-    await this.bus.requestFlush(documentId);
+    await this.flushLiveSessions(documentId);
     const { doc } = await this.store.load(documentId);
     try {
       return await this.createSnapshot(documentId, doc, reason, createdById);
@@ -131,19 +138,18 @@ export class DocumentVersionsService {
     const snapshot = await this.prisma.documentSnapshot.findFirst({ where: { id: snapshotId, documentId } });
     if (!snapshot) throw new NotFoundAppException('Version');
 
-    await this.bus.requestFlush(documentId);
+    await this.flushLiveSessions(documentId);
     const { doc: current } = await this.store.load(documentId);
     const target = docFromState(snapshot.state);
     try {
       const backup = await this.createSnapshot(documentId, current, SnapshotReason.BEFORE_RESTORE, userId);
       const update = buildRestoreUpdate(current, target);
-      const change = await this.store.persist(documentId, update, extractDocumentContent(current), userId);
+      const change = await this.store.persist(documentId, update, userId);
       await this.bus.publish({
         type: 'document-update',
         documentId,
         update: Buffer.from(update).toString('base64'),
         origin: this.bus.instanceId,
-        refreshProjection: true,
       });
       await this.notifier.contentChanged(documentId, change.workspaceId, { treeChanged: change.titleChanged });
       this.logger.log({ event: 'collab.version_restored', documentId, snapshotId, backupSnapshotId: backup.id, userId });
@@ -151,6 +157,14 @@ export class DocumentVersionsService {
     } finally {
       current.destroy();
       target.destroy();
+    }
+  }
+
+  private async flushLiveSessions(documentId: string): Promise<void> {
+    const outcome = await this.bus.requestFlush(documentId);
+    if (outcome === 'failed') {
+      this.logger.warn({ event: 'collab.flush_failed_before_version_change', documentId });
+      throw unsavedLiveChanges();
     }
   }
 

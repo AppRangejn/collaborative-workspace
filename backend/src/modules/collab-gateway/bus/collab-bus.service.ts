@@ -13,12 +13,14 @@ import type { CollabEvent, CollabEventOf, CollabEventType } from './collab-event
 
 type Listener<T extends CollabEventType> = (event: CollabEventOf<T>) => void | Promise<void>;
 
+export type FlushOutcome = 'flushed' | 'failed' | 'timeout';
+
 @Injectable()
 export class CollabBusService implements OnModuleInit, OnModuleDestroy {
   readonly instanceId = randomUUID();
   private readonly logger = new Logger(CollabBusService.name);
   private readonly listeners = new Map<CollabEventType, Set<Listener<CollabEventType>>>();
-  private readonly pendingFlushes = new Map<string, () => void>();
+  private readonly pendingFlushes = new Map<string, (ok: boolean) => void>();
 
   constructor(
     @Inject(REDIS_CLIENT) private readonly redis: Redis,
@@ -31,7 +33,7 @@ export class CollabBusService implements OnModuleInit, OnModuleDestroy {
     });
     await this.subscriber.subscribe(COLLAB_CHANNEL);
     this.on('flush-done', (event) => {
-      this.pendingFlushes.get(event.requestId)?.();
+      this.pendingFlushes.get(event.requestId)?.(event.ok);
     });
   }
 
@@ -62,22 +64,23 @@ export class CollabBusService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  async requestFlush(documentId: string): Promise<boolean> {
+  async requestFlush(documentId: string): Promise<FlushOutcome> {
     const expected = await this.liveInstances(documentId);
-    if (expected === 0) return true;
+    if (expected === 0) return 'flushed';
     const requestId = randomUUID();
-    const done = new Promise<boolean>((resolve) => {
+    const done = new Promise<FlushOutcome>((resolve) => {
       let remaining = expected;
-      const timer = setTimeout(() => {
-        this.pendingFlushes.delete(requestId);
-        resolve(false);
-      }, COLLAB_FLUSH_TIMEOUT_MS);
-      this.pendingFlushes.set(requestId, () => {
-        remaining -= 1;
-        if (remaining > 0) return;
+      let failed = false;
+      const finish = (outcome: FlushOutcome) => {
         clearTimeout(timer);
         this.pendingFlushes.delete(requestId);
-        resolve(true);
+        resolve(outcome);
+      };
+      const timer = setTimeout(() => finish(failed ? 'failed' : 'timeout'), COLLAB_FLUSH_TIMEOUT_MS);
+      this.pendingFlushes.set(requestId, (ok) => {
+        failed ||= !ok;
+        remaining -= 1;
+        if (remaining <= 0) finish(failed ? 'failed' : 'flushed');
       });
     });
     await this.publish({ type: 'flush-request', documentId, requestId });

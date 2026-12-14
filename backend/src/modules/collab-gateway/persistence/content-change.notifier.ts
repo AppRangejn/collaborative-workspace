@@ -7,6 +7,7 @@ import {
   CACHE_KEYS,
   JOBS,
   PAGE_REVALIDATION_DEBOUNCE_MS,
+  PAGE_REVALIDATION_FOLLOW_UP_MS,
   QUEUES,
   REDIS_CLIENT,
   SEARCH_INDEX_DEBOUNCE_MS,
@@ -66,16 +67,19 @@ export class ContentChangeNotifier {
 
   async enqueueRevalidation(documentId: string, slug: string, options: { immediate?: boolean } = {}): Promise<void> {
     await this.invalidatePublicPage(slug);
-    await this.revalidationQueue.add(
-      JOBS.REVALIDATE_PUBLIC_PAGE,
-      { documentId, slug, correlationId: this.correlationId() },
-      options.immediate
-        ? {}
-        : {
-            delay: PAGE_REVALIDATION_DEBOUNCE_MS,
-            deduplication: { id: `revalidate:${slug}`, ttl: PAGE_REVALIDATION_DEBOUNCE_MS, extend: true, replace: true },
-          },
-    );
+    const job = { documentId, slug, correlationId: this.correlationId() };
+    if (!options.immediate) {
+      await this.revalidationQueue.add(JOBS.REVALIDATE_PUBLIC_PAGE, job, {
+        delay: PAGE_REVALIDATION_DEBOUNCE_MS,
+        deduplication: { id: `revalidate:${slug}`, ttl: PAGE_REVALIDATION_DEBOUNCE_MS, extend: true, replace: true },
+      });
+      return;
+    }
+    await this.revalidationQueue.add(JOBS.REVALIDATE_PUBLIC_PAGE, job);
+    await this.revalidationQueue.add(JOBS.REVALIDATE_PUBLIC_PAGE, job, {
+      delay: PAGE_REVALIDATION_FOLLOW_UP_MS,
+      deduplication: { id: `revalidate-follow-up:${slug}`, ttl: PAGE_REVALIDATION_FOLLOW_UP_MS, extend: true, replace: true },
+    });
   }
 
   private correlationId(): string | undefined {

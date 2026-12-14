@@ -8,6 +8,8 @@ import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js'
 import type { DocumentContent } from '../../documents/content/block.types.js';
 import { docFromState, extractDocumentContent } from '../../documents/content/ydoc-content.js';
 
+type Tx = Prisma.TransactionClient;
+
 export interface LoadedDocument {
   doc: Y.Doc;
   pendingUpdates: number;
@@ -49,112 +51,91 @@ export class CrdtStoreService {
     return { doc, pendingUpdates: updates.length };
   }
 
-  async persist(
-    documentId: string,
-    update: Uint8Array,
-    content: DocumentContent,
-    editorId: string | null,
-  ): Promise<PersistedChange> {
-    const change = await this.prisma.$transaction(async (tx) => {
+  async persist(documentId: string, update: Uint8Array, editorId: string | null): Promise<PersistedChange> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
+      const before = await tx.document.findUniqueOrThrow({
+        where: { id: documentId },
+        select: { workspaceId: true, title: true, contentVersion: true },
+      });
       const { count } = await tx.documentUpdate.createMany({
         data: [{ documentId, update: Buffer.from(update), updateHash: sha256Hex(update) }],
         skipDuplicates: true,
       });
-      const before = await tx.document.findUniqueOrThrow({ where: { id: documentId }, select: { title: true } });
-      if (count === 0 && before.title === content.title) {
-        const current = await tx.document.findUniqueOrThrow({
+      if (count === 0) {
+        return { documentId, workspaceId: before.workspaceId, contentVersion: before.contentVersion, titleChanged: false, stored: false };
+      }
+
+      const { doc, updates } = await this.loadInTransaction(tx, documentId);
+      try {
+        const content = this.safeExtract(documentId, doc);
+        const updated = await tx.document.update({
           where: { id: documentId },
+          data: {
+            ...(content && {
+              title: content.title,
+              contentText: content.text,
+              contentBlocks: content.blocks as unknown as Prisma.InputJsonValue,
+              contentVersion: { increment: 1 },
+            }),
+            ...(editorId && { lastEditedById: editorId }),
+          },
           select: { workspaceId: true, contentVersion: true },
         });
-        return { documentId, workspaceId: current.workspaceId, contentVersion: current.contentVersion, titleChanged: false, stored: false };
+        if (updates.length >= this.config.compactionThreshold) await this.compactInTransaction(tx, documentId, doc, updates);
+        return {
+          documentId,
+          workspaceId: updated.workspaceId,
+          contentVersion: updated.contentVersion,
+          titleChanged: content !== null && before.title !== content.title,
+          stored: true,
+        };
+      } finally {
+        doc.destroy();
       }
-      const updated = await tx.document.update({
-        where: { id: documentId },
-        data: {
-          title: content.title,
-          contentText: content.text,
-          contentBlocks: content.blocks as unknown as Prisma.InputJsonValue,
-          contentVersion: { increment: 1 },
-          ...(editorId && { lastEditedById: editorId }),
-        },
-        select: { workspaceId: true, contentVersion: true },
-      });
-      return {
-        documentId,
-        workspaceId: updated.workspaceId,
-        contentVersion: updated.contentVersion,
-        titleChanged: before.title !== content.title,
-        stored: count > 0,
-      };
     });
-
-    if (change.stored) await this.compactIfNeeded(documentId);
-    return change;
-  }
-
-  async refreshProjection(documentId: string, content: DocumentContent): Promise<PersistedChange | null> {
-    return this.prisma.$transaction(async (tx) => {
-      const current = await tx.document.findUniqueOrThrow({
-        where: { id: documentId },
-        select: { title: true, contentText: true, contentBlocks: true },
-      });
-      const unchanged =
-        current.title === content.title &&
-        current.contentText === content.text &&
-        JSON.stringify(current.contentBlocks) === JSON.stringify(content.blocks);
-      if (unchanged) return null;
-      const updated = await tx.document.update({
-        where: { id: documentId },
-        data: {
-          title: content.title,
-          contentText: content.text,
-          contentBlocks: content.blocks as unknown as Prisma.InputJsonValue,
-          contentVersion: { increment: 1 },
-        },
-        select: { workspaceId: true, contentVersion: true },
-      });
-      return {
-        documentId,
-        workspaceId: updated.workspaceId,
-        contentVersion: updated.contentVersion,
-        titleChanged: current.title !== content.title,
-        stored: false,
-      };
-    });
-  }
-
-  async compactIfNeeded(documentId: string): Promise<boolean> {
-    const pending = await this.prisma.documentUpdate.count({ where: { documentId } });
-    if (pending < this.config.compactionThreshold) return false;
-    await this.compact(documentId);
-    return true;
   }
 
   async compact(documentId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
-      const [state, updates] = await Promise.all([
-        tx.documentState.findUnique({ where: { documentId }, select: { state: true } }),
-        tx.documentUpdate.findMany({ where: { documentId }, orderBy: { id: 'asc' }, select: { id: true, update: true } }),
-      ]);
-      const last = updates.at(-1);
-      if (!last) return;
-
-      const doc = docFromState(state?.state ?? new Uint8Array(), updates.map((u) => u.update));
-      const merged = Buffer.from(Y.encodeStateAsUpdate(doc));
-      doc.destroy();
-
-      await tx.documentState.upsert({
-        where: { documentId },
-        create: { documentId, state: merged, compactedThroughUpdateId: last.id },
-        update: { state: merged, compactedThroughUpdateId: last.id },
-      });
-      await tx.documentUpdate.deleteMany({ where: { documentId, id: { lte: last.id } } });
-      this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: updates.length, bytes: merged.length });
+      const { doc, updates } = await this.loadInTransaction(tx, documentId);
+      try {
+        await this.compactInTransaction(tx, documentId, doc, updates);
+      } finally {
+        doc.destroy();
+      }
     });
   }
 
-  extract(doc: Y.Doc): DocumentContent {
-    return extractDocumentContent(doc);
+  private async loadInTransaction(tx: Tx, documentId: string): Promise<{ doc: Y.Doc; updates: { id: bigint }[] }> {
+    const [state, updates] = await Promise.all([
+      tx.documentState.findUnique({ where: { documentId }, select: { state: true } }),
+      tx.documentUpdate.findMany({ where: { documentId }, orderBy: { id: 'asc' }, select: { id: true, update: true } }),
+    ]);
+    const doc = docFromState(state?.state ?? new Uint8Array(), updates.map((u) => u.update));
+    return { doc, updates };
+  }
+
+  private async compactInTransaction(tx: Tx, documentId: string, doc: Y.Doc, updates: { id: bigint }[]): Promise<void> {
+    const last = updates.at(-1);
+    if (!last) return;
+    const merged = Buffer.from(Y.encodeStateAsUpdate(doc));
+    await tx.documentState.upsert({
+      where: { documentId },
+      create: { documentId, state: merged, compactedThroughUpdateId: last.id },
+      update: { state: merged, compactedThroughUpdateId: last.id },
+    });
+    await tx.documentUpdate.deleteMany({ where: { documentId, id: { lte: last.id } } });
+    this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: updates.length, bytes: merged.length });
+  }
+
+  private safeExtract(documentId: string, doc: Y.Doc): DocumentContent | null {
+    try {
+      return extractDocumentContent(doc);
+    } catch (error) {
+      this.logger.error({ event: 'collab.projection_failed', documentId, error: String(error) });
+      return null;
+    }
   }
 }

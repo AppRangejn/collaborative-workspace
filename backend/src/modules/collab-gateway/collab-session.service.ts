@@ -10,6 +10,7 @@ import { collabConfig } from '../../config/index.js';
 import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
+import { sanitizeAwarenessUpdate } from './awareness-guard.js';
 import { CollabBusService } from './bus/collab-bus.service.js';
 import type { CollabEventOf } from './bus/collab-events.js';
 import { CollabMetrics } from './collab.metrics.js';
@@ -29,11 +30,14 @@ const CLOSE_FLUSH_ATTEMPTS = 3;
 export interface CollabConnection {
   socket: WebSocket;
   userId: string;
+  displayName: string;
   shareToken?: string;
   canEdit: boolean;
   awarenessIds: Set<number>;
   accessExpiresAt?: Date | null;
   accessTimer?: NodeJS.Timeout | null;
+  tokenExpiresAt?: Date | null;
+  tokenTimer?: NodeJS.Timeout | null;
 }
 
 interface Session {
@@ -42,8 +46,8 @@ interface Session {
   doc: Y.Doc;
   awareness: awarenessProtocol.Awareness;
   connections: Map<WebSocket, CollabConnection>;
+  awarenessOwners: Map<number, CollabConnection>;
   pending: Uint8Array[];
-  projectionDirty: boolean;
   pendingEditorId: string | null;
   firstPendingAt: number | null;
   flushTimer: NodeJS.Timeout | null;
@@ -51,6 +55,8 @@ interface Session {
   flushing: Promise<void>;
   lastSnapshotAt: number;
   closed: boolean;
+  closeCode: number;
+  closeReason: string;
 }
 
 @Injectable()
@@ -99,6 +105,10 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       connection.socket.off('message', bufferEarly);
     }
 
+    if (session.closed) {
+      connection.socket.close(session.closeCode, session.closeReason);
+      return;
+    }
     if (session.idleTimer) {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
@@ -113,6 +123,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       return;
     }
     this.scheduleAccessCheck(session, connection, connection.accessExpiresAt ?? null);
+    this.scheduleTokenExpiry(session, connection);
 
     const encoder = encoding.createEncoder();
     encoding.writeVarUint(encoder, MESSAGE_SYNC);
@@ -133,9 +144,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     for (const message of early) this.onMessage(session, connection, message);
   }
 
-  async flush(documentId: string): Promise<void> {
+  async flush(documentId: string): Promise<boolean> {
     const session = this.sessions.get(documentId);
-    if (session) await this.flushSession(session);
+    return session ? this.flushSession(session) : true;
   }
 
   private async getOrLoad(documentId: string, workspaceId: string): Promise<Session> {
@@ -162,8 +173,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       doc,
       awareness,
       connections: new Map(),
+      awarenessOwners: new Map(),
       pending: [],
-      projectionDirty: false,
       pendingEditorId: null,
       firstPendingAt: null,
       flushTimer: null,
@@ -171,6 +182,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       flushing: Promise.resolve(),
       lastSnapshotAt,
       closed: false,
+      closeCode: 1000,
+      closeReason: '',
     };
 
     doc.on('update', (update: Uint8Array, origin: unknown) => this.onDocUpdate(session, update, origin));
@@ -199,7 +212,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       if (messageType === MESSAGE_SYNC) {
         this.onSyncMessage(session, connection, decoder);
       } else if (messageType === MESSAGE_AWARENESS) {
-        awarenessProtocol.applyAwarenessUpdate(session.awareness, decoding.readVarUint8Array(decoder), connection);
+        const update = sanitizeAwarenessUpdate(decoding.readVarUint8Array(decoder), connection, session.awarenessOwners);
+        if (update) awarenessProtocol.applyAwarenessUpdate(session.awareness, update, connection);
       } else if (messageType === MESSAGE_QUERY_AWARENESS) {
         const encoder = encoding.createEncoder();
         encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
@@ -271,8 +285,14 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   ): void {
     const connection = origin && typeof origin === 'object' && 'awarenessIds' in origin ? (origin as CollabConnection) : null;
     if (connection) {
-      added.forEach((id) => connection.awarenessIds.add(id));
-      removed.forEach((id) => connection.awarenessIds.delete(id));
+      for (const id of added) {
+        connection.awarenessIds.add(id);
+        session.awarenessOwners.set(id, connection);
+      }
+      for (const id of removed) {
+        connection.awarenessIds.delete(id);
+        session.awarenessOwners.delete(id);
+      }
     }
     const changed = [...added, ...updated, ...removed];
     const encoder = encoding.createEncoder();
@@ -289,22 +309,19 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     session.flushTimer = setTimeout(() => void this.flushSession(session), delay);
   }
 
-  private flushSession(session: Session): Promise<void> {
-    session.flushing = session.flushing.then(() => this.persistPending(session));
-    return session.flushing;
+  private flushSession(session: Session): Promise<boolean> {
+    const result = session.flushing.then(() => this.persistPending(session));
+    session.flushing = result.then(() => undefined);
+    return result;
   }
 
-  private async persistPending(session: Session): Promise<void> {
+  private async persistPending(session: Session): Promise<boolean> {
     if (session.flushTimer) {
       clearTimeout(session.flushTimer);
       session.flushTimer = null;
     }
-    if (session.pending.length === 0) {
-      if (session.projectionDirty) await this.refreshProjection(session);
-      return;
-    }
+    if (session.pending.length === 0) return true;
 
-    session.projectionDirty = false;
     const updates = session.pending;
     const editorId = session.pendingEditorId;
     session.pending = [];
@@ -312,11 +329,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     session.firstPendingAt = null;
 
     const end = this.metrics.flushDuration.startTimer();
+    let change;
     try {
-      const merged = Y.mergeUpdates(updates);
-      const change = await this.store.persist(session.documentId, merged, this.store.extract(session.doc), editorId);
-      await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
-      await this.maybeSnapshot(session);
+      change = await this.store.persist(session.documentId, Y.mergeUpdates(updates), editorId);
       this.metrics.flushes.inc({ result: 'ok' });
     } catch (error) {
       session.pending = [...updates, ...session.pending];
@@ -325,21 +340,18 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       this.metrics.flushes.inc({ result: 'error' });
       this.logger.error({ event: 'collab.flush_failed', documentId: session.documentId, error: String(error) });
       if (!session.closed) session.flushTimer = setTimeout(() => void this.flushSession(session), this.config.persistDebounceMs * 2);
+      return false;
     } finally {
       end();
     }
-  }
 
-  private async refreshProjection(session: Session): Promise<void> {
-    session.projectionDirty = false;
     try {
-      const change = await this.store.refreshProjection(session.documentId, this.store.extract(session.doc));
-      if (change) await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
+      await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
+      await this.maybeSnapshot(session);
     } catch (error) {
-      session.projectionDirty = true;
-      this.logger.error({ event: 'collab.projection_refresh_failed', documentId: session.documentId, error: String(error) });
-      if (!session.closed) session.flushTimer = setTimeout(() => void this.flushSession(session), this.config.persistDebounceMs * 2);
+      this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });
     }
+    return true;
   }
 
   private async maybeSnapshot(session: Session): Promise<void> {
@@ -350,9 +362,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   private leave(session: Session, connection: CollabConnection): void {
     this.clearAccessTimer(connection);
+    this.clearTokenTimer(connection);
     if (!session.connections.delete(connection.socket)) return;
     this.metrics.connections.dec();
-    awarenessProtocol.removeAwarenessStates(session.awareness, [...connection.awarenessIds], null);
+    const ids = [...connection.awarenessIds];
+    for (const id of ids) session.awarenessOwners.delete(id);
+    awarenessProtocol.removeAwarenessStates(session.awareness, ids, null);
 
     if (session.connections.size === 0 && !session.closed) {
       void this.flushSession(session);
@@ -381,6 +396,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   private closeSession(session: Session, code: number, reason: string): Promise<void> {
     if (session.closed) return this.closing.get(session.documentId) ?? Promise.resolve();
     session.closed = true;
+    session.closeCode = code;
+    session.closeReason = reason;
     const done = this.finishClose(session, code, reason).finally(() => this.closing.delete(session.documentId));
     this.closing.set(session.documentId, done);
     return done;
@@ -402,8 +419,13 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
         reason,
       });
     }
-    for (const connection of session.connections.values()) connection.socket.close(code, reason);
+    for (const connection of session.connections.values()) {
+      this.clearAccessTimer(connection);
+      this.clearTokenTimer(connection);
+      connection.socket.close(code, reason);
+    }
     session.connections.clear();
+    session.awarenessOwners.clear();
     session.awareness.destroy();
     session.doc.destroy();
     this.sessions.delete(session.documentId);
@@ -417,10 +439,6 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     const session = this.sessions.get(event.documentId);
     if (!session || session.closed) return;
     Y.applyUpdate(session.doc, Buffer.from(event.update, 'base64'), REMOTE_ORIGIN);
-    if (event.refreshProjection) {
-      session.projectionDirty = true;
-      this.scheduleFlush(session);
-    }
   }
 
   private async onSyncRequest(event: CollabEventOf<'sync-request'>): Promise<void> {
@@ -441,15 +459,19 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   private async onFlushRequest(event: CollabEventOf<'flush-request'>): Promise<void> {
     const session = this.sessions.get(event.documentId);
     if (!session) return;
-    await this.flushSession(session);
-    await this.bus.publish({ type: 'flush-done', requestId: event.requestId });
+    const ok = await this.flushSession(session);
+    await this.bus.publish({ type: 'flush-done', requestId: event.requestId, ok });
   }
 
   private async onDocumentsDeleted(event: CollabEventOf<'documents-deleted'>): Promise<void> {
-    const sessions = event.documentIds
-      .map((id) => this.sessions.get(id))
-      .filter((session): session is Session => session !== undefined);
-    await Promise.all(sessions.map((session) => this.closeSession(session, WS_CLOSE.DOCUMENT_DELETED, 'Document deleted')));
+    const close = (session: Session) => this.closeSession(session, WS_CLOSE.DOCUMENT_DELETED, 'Document deleted');
+    await Promise.all(
+      event.documentIds.map(async (id) => {
+        const loading = this.loading.get(id);
+        const session = loading ? await loading.catch(() => undefined) : this.sessions.get(id);
+        if (session) await close(session);
+      }),
+    );
   }
 
   private async onAccessChanged(event: CollabEventOf<'access-changed'>): Promise<void> {
@@ -495,6 +517,23 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
         this.logger.warn({ event: 'collab.access_check_failed', documentId: session.documentId, error: String(error) }),
       );
     }, delay);
+  }
+
+  private scheduleTokenExpiry(session: Session, connection: CollabConnection): void {
+    this.clearTokenTimer(connection);
+    if (!connection.tokenExpiresAt) return;
+    const delay = Math.min(Math.max(connection.tokenExpiresAt.getTime() - Date.now(), 0), MAX_TIMER_MS);
+    connection.tokenTimer = setTimeout(() => {
+      connection.tokenTimer = null;
+      if (!session.connections.has(connection.socket)) return;
+      this.logger.log({ event: 'collab.token_expired', documentId: session.documentId, userId: connection.userId });
+      connection.socket.close(WS_CLOSE.TOKEN_EXPIRED, 'Access token expired');
+    }, delay);
+  }
+
+  private clearTokenTimer(connection: CollabConnection): void {
+    if (connection.tokenTimer) clearTimeout(connection.tokenTimer);
+    connection.tokenTimer = null;
   }
 
   private clearAccessTimer(connection: CollabConnection): void {

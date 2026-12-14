@@ -5,6 +5,8 @@ import { sanitizeBlocks, sanitizeText } from './sanitize.js';
 
 type DeltaOp = { insert?: unknown; attributes?: Record<string, unknown> };
 
+export const MAX_EXTRACT_DEPTH = 16;
+
 const MARK_ATTRIBUTES: Readonly<Record<string, InlineMark>> = {
   bold: 'bold',
   italic: 'italic',
@@ -40,13 +42,14 @@ function inlineRuns(element: Y.XmlElement | Y.XmlFragment): TextRun[] {
   return runs;
 }
 
-function plainText(node: Y.XmlElement | Y.XmlText): string {
+function plainText(node: Y.XmlElement | Y.XmlText, depth = 0): string {
   if (node instanceof Y.XmlText) {
     return (node.toDelta() as DeltaOp[]).map((op) => (typeof op.insert === 'string' ? op.insert : '')).join('');
   }
+  if (depth >= MAX_EXTRACT_DEPTH) return '';
   return node
     .toArray()
-    .map((child) => (child instanceof Y.XmlElement || child instanceof Y.XmlText ? plainText(child) : ''))
+    .map((child) => (child instanceof Y.XmlElement || child instanceof Y.XmlText ? plainText(child, depth + 1) : ''))
     .join('');
 }
 
@@ -56,6 +59,7 @@ function itemRuns(item: Y.XmlElement): TextRun[] {
 }
 
 function collectListItems(list: Y.XmlElement, depth: number, out: ListItem[]): void {
+  if (depth >= MAX_EXTRACT_DEPTH) return;
   for (const item of list.toArray()) {
     if (!(item instanceof Y.XmlElement)) continue;
     out.push({ depth, content: itemRuns(item) });
@@ -68,6 +72,7 @@ function collectListItems(list: Y.XmlElement, depth: number, out: ListItem[]): v
 }
 
 function collectTaskItems(list: Y.XmlElement, depth: number, out: TaskItem[]): void {
+  if (depth >= MAX_EXTRACT_DEPTH) return;
   for (const item of list.toArray()) {
     if (!(item instanceof Y.XmlElement)) continue;
     const checked = item.getAttribute('checked') as unknown;

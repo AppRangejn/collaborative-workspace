@@ -6,6 +6,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { appConfig } from '../../config/index.js';
 import { COLLAB_WS_PATH } from '../../constants/index.js';
+import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { AccessTokenService } from '../auth/tokens/access-token.service.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import { CollabSessionService } from './collab-session.service.js';
@@ -49,6 +50,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly tokens: AccessTokenService,
     private readonly access: DocumentAccessService,
     private readonly sessions: CollabSessionService,
+    private readonly prisma: PrismaService,
     @Inject(appConfig.KEY) private readonly config: ConfigType<typeof appConfig>,
   ) {}
 
@@ -75,8 +77,9 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     const origin = req.headers.origin;
     if (origin && !this.config.corsOrigins.includes(origin)) return rejectUpgrade(socket, 403, 'Forbidden');
 
-    const user = target.token ? await this.tokens.verify(target.token) : null;
-    if (!user) return rejectUpgrade(socket, 401, 'Unauthorized');
+    const verified = target.token ? await this.tokens.verifyWithExpiry(target.token) : null;
+    if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');
+    const { user, expiresAt: tokenExpiresAt } = verified;
 
     const access = await this.access.resolve({
       userId: user.id,
@@ -84,6 +87,8 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
       shareToken: target.shareToken,
     });
     if (!access?.permissions.canView) return rejectUpgrade(socket, 404, 'Not Found');
+    const profile = await this.prisma.user.findUnique({ where: { id: user.id }, select: { name: true } });
+    if (!profile) return rejectUpgrade(socket, 401, 'Unauthorized');
 
     this.wss.handleUpgrade(req, socket, head, (ws) => {
       ws.binaryType = 'nodebuffer';
@@ -93,10 +98,12 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
         .join(target.documentId, access.workspaceId, {
           socket: ws,
           userId: user.id,
+          displayName: profile.name,
           shareToken: target.shareToken,
           canEdit: access.permissions.canEdit,
           awarenessIds: new Set(),
           accessExpiresAt: access.linkExpiresAt,
+          tokenExpiresAt,
         })
         .catch((error: unknown) => {
           this.logger.error({ event: 'collab.join_failed', documentId: target.documentId, error: String(error) });
