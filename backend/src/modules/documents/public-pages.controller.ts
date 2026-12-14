@@ -1,6 +1,7 @@
 import { Controller, Get, Param, ParseUUIDPipe, Res } from '@nestjs/common';
 import { ApiFoundResponse, ApiOkResponse, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
+import { UnthrottledForInternalCaller } from '../../common/decorators/internal-caller.decorator.js';
 import { Public } from '../../common/decorators/public.decorator.js';
 import { AttachmentsService } from './attachments.service.js';
 import { PublicPageDto } from './dto/public-page.dto.js';
@@ -9,6 +10,7 @@ import { SlugPipe } from './slug.pipe.js';
 
 @ApiTags('public')
 @Public()
+@UnthrottledForInternalCaller()
 @Controller('public/pages')
 export class PublicPagesController {
   constructor(

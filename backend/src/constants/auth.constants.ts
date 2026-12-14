@@ -1,4 +1,5 @@
 export const IS_PUBLIC_ROUTE_KEY = 'isPublicRoute';
+export const INTERNAL_CALLER_UNTHROTTLED_KEY = 'internalCallerUnthrottled';
 
 export const PASSWORD_MIN_LENGTH = 8;
 export const PASSWORD_MAX_LENGTH = 128;

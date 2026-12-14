@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from 'next/server';
+import { internalCallerHeaders } from '@/lib/api/internal';
 import { serverConfig } from '@/lib/config';
 
 interface Context {
@@ -14,6 +15,7 @@ export async function GET(_request: NextRequest, context: Context): Promise<Next
   let upstream: Response;
   try {
     upstream = await fetch(`${serverConfig.apiUrl}/api/v1/public/pages/${slug}/attachments/${attachmentId}`, {
+      headers: internalCallerHeaders(),
       redirect: 'manual',
       cache: 'no-store',
     });

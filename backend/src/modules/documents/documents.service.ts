@@ -26,12 +26,21 @@ type Tx = Prisma.TransactionClient;
 
 const MIN_POSITION_GAP = 1e-9;
 
-const documentInclude = {
+export const documentMetadataSelect = {
+  id: true,
+  workspaceId: true,
+  parentId: true,
+  title: true,
+  icon: true,
+  contentVersion: true,
+  createdAt: true,
+  updatedAt: true,
+  deletedAt: true,
   publication: { select: { slug: true, publishedAt: true } },
   lastEditedBy: { select: { id: true, name: true } },
-} satisfies Prisma.DocumentInclude;
+} satisfies Prisma.DocumentSelect;
 
-type DocumentWithRelations = Prisma.DocumentGetPayload<{ include: typeof documentInclude }>;
+type DocumentWithRelations = Prisma.DocumentGetPayload<{ select: typeof documentMetadataSelect }>;
 
 export function positionBetween(previous: number | null, next: number | null): number | null {
   if (previous === null && next === null) return 1;
@@ -161,7 +170,7 @@ export class DocumentsService {
           lastEditedById: userId,
           state: { create: { state } },
         },
-        include: documentInclude,
+        select: documentMetadataSelect,
       });
     });
 
@@ -172,7 +181,7 @@ export class DocumentsService {
 
   async get(userId: string, documentId: string, shareToken?: string): Promise<DocumentDto> {
     const access = await this.access.require({ userId, documentId, shareToken }, 'view');
-    const document = await this.prisma.document.findUniqueOrThrow({ where: { id: documentId }, include: documentInclude });
+    const document = await this.prisma.document.findUniqueOrThrow({ where: { id: documentId }, select: documentMetadataSelect });
     return this.toDto(document, access);
   }
 
@@ -181,7 +190,7 @@ export class DocumentsService {
     const document = await this.prisma.document.update({
       where: { id: documentId },
       data: { ...(dto.icon !== undefined && { icon: dto.icon }), lastEditedById: userId },
-      include: documentInclude,
+      select: documentMetadataSelect,
     });
     await this.notifier.invalidateTree(access.workspaceId);
     return this.toDto(document, access);

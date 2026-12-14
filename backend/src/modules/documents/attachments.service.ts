@@ -8,8 +8,8 @@ import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js
 import { DocumentAccessService } from './access/document-access.service.js';
 import { referencedAttachmentIds } from './attachments-cleanup.service.js';
 import { IMAGE_SIGNATURE_BYTES, matchesImageSignature } from './content/image-signature.js';
-import { sanitizeBlocks } from './content/sanitize.js';
 import { AttachmentDto, AttachmentUploadDto, AttachmentUrlDto, CreateAttachmentDto } from './dto/attachment.dto.js';
+import { PublicationService } from './publication.service.js';
 
 interface AttachmentRow {
   id: string;
@@ -50,6 +50,7 @@ export class AttachmentsService {
     private readonly access: DocumentAccessService,
     private readonly planLimits: PlanLimitsService,
     private readonly storage: StorageService,
+    private readonly publication: PublicationService,
   ) {}
 
   async createUpload(
@@ -162,15 +163,16 @@ export class AttachmentsService {
   }
 
   async publicUrl(slug: string, attachmentId: string): Promise<string> {
+    const page = await this.publication.publicPage(slug);
     const attachment = await this.prisma.attachment.findFirst({
       where: {
         id: attachmentId,
         status: AttachmentStatus.UPLOADED,
         document: { deletedAt: null, publication: { slug } },
       },
-      include: { document: { select: { contentBlocks: true } } },
+      select: { id: true, storageKey: true, fileName: true },
     });
-    if (!attachment || !referencedAttachmentIds(sanitizeBlocks(attachment.document.contentBlocks)).has(attachment.id)) {
+    if (!attachment || !referencedAttachmentIds(page.blocks).has(attachment.id)) {
       throw new NotFoundAppException('Attachment');
     }
     return (await this.signed(attachment.storageKey, attachment.fileName)).url;

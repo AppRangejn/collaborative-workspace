@@ -5,6 +5,7 @@ import { Redis } from 'ioredis';
 import { ClsService } from 'nestjs-cls';
 import {
   CACHE_KEYS,
+  DEBOUNCE_RELEASE_MARGIN_MS,
   JOBS,
   PAGE_REVALIDATION_DEBOUNCE_MS,
   PAGE_REVALIDATION_FOLLOW_UP_MS,
@@ -56,7 +57,7 @@ export class ContentChangeNotifier {
       { documentId, correlationId: this.correlationId() },
       {
         delay: SEARCH_INDEX_DEBOUNCE_MS,
-        deduplication: { id: `index:${documentId}`, ttl: SEARCH_INDEX_DEBOUNCE_MS, extend: true, replace: true },
+        deduplication: { id: `index:${documentId}`, ttl: SEARCH_INDEX_DEBOUNCE_MS - DEBOUNCE_RELEASE_MARGIN_MS },
       },
     );
   }
@@ -71,7 +72,7 @@ export class ContentChangeNotifier {
     if (!options.immediate) {
       await this.revalidationQueue.add(JOBS.REVALIDATE_PUBLIC_PAGE, job, {
         delay: PAGE_REVALIDATION_DEBOUNCE_MS,
-        deduplication: { id: `revalidate:${slug}`, ttl: PAGE_REVALIDATION_DEBOUNCE_MS, extend: true, replace: true },
+        deduplication: { id: `revalidate:${slug}`, ttl: PAGE_REVALIDATION_DEBOUNCE_MS - DEBOUNCE_RELEASE_MARGIN_MS },
       });
       return;
     }

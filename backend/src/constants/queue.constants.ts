@@ -19,6 +19,7 @@ export const JOBS = {
   CLEANUP_STORAGE: 'cleanup-storage',
 } as const;
 
-export const SEARCH_INDEX_DEBOUNCE_MS = 1_500;
-export const PAGE_REVALIDATION_DEBOUNCE_MS = 2_000;
+export const SEARCH_INDEX_DEBOUNCE_MS = 10_000;
+export const PAGE_REVALIDATION_DEBOUNCE_MS = 5_000;
+export const DEBOUNCE_RELEASE_MARGIN_MS = 500;
 export const PAGE_REVALIDATION_FOLLOW_UP_MS = 5_000;
