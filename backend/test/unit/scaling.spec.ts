@@ -1,5 +1,5 @@
 import { WorkerHost } from '@nestjs/bullmq';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import * as Y from 'yjs';
 import { TokenBucket } from '../../src/common/utils/token-bucket.js';
 import { sha256Hex } from '../../src/common/utils/crypto.util.js';
@@ -132,6 +132,10 @@ describe('WebSocket handshake rate limit', () => {
   });
 
   it('a reconnect storm past the burst gets 503 with Retry-After before any token or database work', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
     const verify = vi.fn(() => Promise.resolve(null));
     const metrics = { handshakesThrottled: metric() };
     const gateway = new CollabGateway(
@@ -294,7 +298,7 @@ describe('a cache miss fills the cache once', () => {
     const load = vi.fn(() => new Promise<string[]>((resolve) => (release = () => resolve(['node']))));
 
     const reads = Array.from({ length: 20 }, () => readThroughVersionedCache(redis as never, keys, load));
-    await new Promise((resolve) => setTimeout(resolve, CACHE_FILL.POLL_MS));
+    await vi.waitFor(() => expect(load).toHaveBeenCalled());
     release();
 
     expect(await Promise.all(reads)).toEqual(Array.from({ length: 20 }, () => ['node']));
