@@ -21,6 +21,7 @@ export interface PersistedChange {
   contentVersion: number;
   titleChanged: boolean;
   stored: boolean;
+  publicationSlug: string | null;
 }
 
 @Injectable()
@@ -56,14 +57,22 @@ export class CrdtStoreService {
       await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
       const before = await tx.document.findUniqueOrThrow({
         where: { id: documentId },
-        select: { workspaceId: true, title: true, contentVersion: true },
+        select: { workspaceId: true, title: true, contentVersion: true, publication: { select: { slug: true } } },
       });
+      const publicationSlug = before.publication?.slug ?? null;
       const { count } = await tx.documentUpdate.createMany({
         data: [{ documentId, update: Buffer.from(update), updateHash: sha256Hex(update) }],
         skipDuplicates: true,
       });
       if (count === 0) {
-        return { documentId, workspaceId: before.workspaceId, contentVersion: before.contentVersion, titleChanged: false, stored: false };
+        return {
+          documentId,
+          workspaceId: before.workspaceId,
+          contentVersion: before.contentVersion,
+          titleChanged: false,
+          stored: false,
+          publicationSlug,
+        };
       }
 
       const { doc, updates } = await this.loadInTransaction(tx, documentId);
@@ -89,6 +98,7 @@ export class CrdtStoreService {
           contentVersion: updated.contentVersion,
           titleChanged: content !== null && before.title !== content.title,
           stored: true,
+          publicationSlug,
         };
       } finally {
         doc.destroy();

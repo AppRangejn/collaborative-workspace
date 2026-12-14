@@ -152,7 +152,10 @@ export class DocumentVersionsService {
         origin: this.bus.instanceId,
         stored: true,
       });
-      await this.notifier.contentChanged(documentId, change.workspaceId, { treeChanged: change.titleChanged });
+      await this.notifier.contentChanged(documentId, change.workspaceId, {
+        treeChanged: change.titleChanged,
+        publicationSlug: change.publicationSlug,
+      });
       this.logger.log({ event: 'collab.version_restored', documentId, snapshotId, backupSnapshotId: backup.id, userId });
       return backup;
     } finally {

@@ -142,10 +142,8 @@ export class NotificationsProcessor extends WorkerHost {
   }
 
   private async withAccess(documentId: string, userIds: string[]): Promise<string[]> {
-    const checks = await Promise.all(
-      userIds.map(async (userId) => ((await this.access.resolve({ userId, documentId }))?.permissions.canView ? userId : null)),
-    );
-    return checks.filter((id): id is string => id !== null);
+    const viewers = await this.access.viewersAmong(documentId, userIds);
+    return userIds.filter((userId) => viewers.has(userId));
   }
 
   private async documentTitle(documentId: string): Promise<string> {

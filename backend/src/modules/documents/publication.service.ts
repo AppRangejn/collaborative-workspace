@@ -7,6 +7,7 @@ import { uniqueSlug } from '../../common/utils/slug.util.js';
 import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT } from '../../constants/index.js';
 import { Prisma, type DocumentPublication } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
+import { readVersionedCache } from '../../infrastructure/redis/redis-commands.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { DocumentAccessService } from './access/document-access.service.js';
@@ -83,10 +84,13 @@ export class PublicationService {
   }
 
   async publicPage(slug: string): Promise<PublicPageDto> {
-    const version = Number((await this.redis.get(CACHE_KEYS.publicPageVersion(slug))) ?? 0);
-    const key = CACHE_KEYS.publicPage(slug, version);
-    const cached = await this.redis.get(key);
+    const { version, value: cached } = await readVersionedCache(
+      this.redis,
+      CACHE_KEYS.publicPageVersion(slug),
+      CACHE_KEYS.publicPagePrefix(slug),
+    );
     if (cached) return JSON.parse(cached) as PublicPageDto;
+    const key = CACHE_KEYS.publicPage(slug, version);
 
     const publication = await this.prisma.documentPublication.findUnique({
       where: { slug },

@@ -8,6 +8,7 @@ import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT, YDOC_FIELDS } from '../../
 import { Prisma } from '../../generated/prisma/client.js';
 import { WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
+import { readVersionedCache } from '../../infrastructure/redis/redis-commands.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
@@ -67,10 +68,13 @@ export class DocumentsService {
 
   async tree(userId: string, workspaceId: string): Promise<TreeNodeDto[]> {
     await this.workspaceAccess.requireMember(userId, workspaceId);
-    const version = Number((await this.redis.get(CACHE_KEYS.treeVersion(workspaceId))) ?? 0);
-    const key = CACHE_KEYS.tree(workspaceId, version);
-    const cached = await this.redis.get(key);
+    const { version, value: cached } = await readVersionedCache(
+      this.redis,
+      CACHE_KEYS.treeVersion(workspaceId),
+      CACHE_KEYS.treePrefix(workspaceId),
+    );
     if (cached) return JSON.parse(cached) as TreeNodeDto[];
+    const key = CACHE_KEYS.tree(workspaceId, version);
 
     const documents = await this.prisma.document.findMany({
       where: { workspaceId, deletedAt: null },
@@ -174,7 +178,7 @@ export class DocumentsService {
       });
     });
 
-    await this.notifier.contentChanged(created.id, workspaceId, { treeChanged: true });
+    await this.notifier.contentChanged(created.id, workspaceId, { treeChanged: true, publicationSlug: null });
     this.logger.log({ event: 'document.created', documentId: created.id, workspaceId, userId });
     return this.toDto(created, await this.access.require({ userId, documentId: created.id }, 'view'));
   }

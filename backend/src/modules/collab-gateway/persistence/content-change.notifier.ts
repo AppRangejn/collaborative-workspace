@@ -36,15 +36,21 @@ export class ContentChangeNotifier {
     @InjectQueue(QUEUES.PAGE_REVALIDATION) private readonly revalidationQueue: Queue<RevalidatePageJob>,
   ) {}
 
-  async contentChanged(documentId: string, workspaceId: string, options: { treeChanged: boolean }): Promise<void> {
+  async contentChanged(
+    documentId: string,
+    workspaceId: string,
+    options: { treeChanged: boolean; publicationSlug?: string | null },
+  ): Promise<void> {
     const tasks: Promise<unknown>[] = [this.enqueueIndex(documentId)];
     if (options.treeChanged) tasks.push(this.invalidateTree(workspaceId));
-    const publication = await this.prisma.documentPublication.findUnique({
-      where: { documentId },
-      select: { slug: true },
-    });
-    if (publication) tasks.push(this.enqueueRevalidation(documentId, publication.slug));
+    const slug = options.publicationSlug !== undefined ? options.publicationSlug : await this.publicationSlug(documentId);
+    if (slug) tasks.push(this.enqueueRevalidation(documentId, slug));
     await Promise.all(tasks);
+  }
+
+  private async publicationSlug(documentId: string): Promise<string | null> {
+    const publication = await this.prisma.documentPublication.findUnique({ where: { documentId }, select: { slug: true } });
+    return publication?.slug ?? null;
   }
 
   async invalidateTree(workspaceId: string): Promise<void> {

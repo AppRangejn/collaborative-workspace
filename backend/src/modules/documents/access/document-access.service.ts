@@ -67,6 +67,40 @@ export class DocumentAccessService {
     };
   }
 
+  async viewersAmong(documentId: string, userIds: string[]): Promise<Set<string>> {
+    const candidates = [...new Set(userIds)];
+    if (candidates.length === 0) return new Set();
+    const document = await this.prisma.document.findUnique({
+      where: { id: documentId },
+      select: { workspaceId: true, deletedAt: true },
+    });
+    if (!document || document.deletedAt) return new Set();
+
+    const [members, shares] = await Promise.all([
+      this.prisma.workspaceMember.findMany({
+        where: { workspaceId: document.workspaceId, userId: { in: candidates } },
+        select: { userId: true, role: true },
+      }),
+      this.prisma.documentShare.findMany({
+        where: { documentId, userId: { in: candidates } },
+        select: { userId: true, level: true },
+      }),
+    ]);
+    const roles = new Map(members.map((member) => [member.userId, member.role]));
+    const levels = new Map(shares.map((share) => [share.userId, share.level]));
+    return new Set(
+      candidates.filter(
+        (userId) =>
+          resolveDocumentPermissions({
+            workspaceRole: roles.get(userId) ?? null,
+            shareLevel: levels.get(userId) ?? null,
+            linkLevel: null,
+            deleted: false,
+          }).canView,
+      ),
+    );
+  }
+
   async require(
     request: AccessRequest,
     capability: DocumentCapability,

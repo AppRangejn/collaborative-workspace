@@ -59,7 +59,7 @@ class FakeStore {
   persist(documentId: string, update: Uint8Array) {
     if (this.hang) return new Promise<never>(() => undefined);
     this.persisted.push(update);
-    return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, stored: true });
+    return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, stored: true, publicationSlug: null });
   }
 }
 

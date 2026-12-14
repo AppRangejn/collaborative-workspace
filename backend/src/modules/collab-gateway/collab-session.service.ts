@@ -307,7 +307,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     encoding.writeVarUint(encoder, MESSAGE_AWARENESS);
     encoding.writeVarUint8Array(encoder, awarenessProtocol.encodeAwarenessUpdate(session.awareness, changed));
     const message = encoding.toUint8Array(encoder);
-    for (const target of session.connections.values()) this.send(target, message);
+    for (const target of session.connections.values()) {
+      if (target !== connection) this.send(target, message);
+    }
   }
 
   private scheduleFlush(session: Session): void {
@@ -379,7 +381,10 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     void this.bus.markLive(session.documentId, true).catch(() => undefined);
 
     try {
-      await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
+      await this.notifier.contentChanged(session.documentId, change.workspaceId, {
+        treeChanged: change.titleChanged,
+        publicationSlug: change.publicationSlug,
+      });
       await this.maybeSnapshot(session);
     } catch (error) {
       this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });
