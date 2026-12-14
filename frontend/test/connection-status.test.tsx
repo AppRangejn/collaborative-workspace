@@ -11,6 +11,12 @@ describe('collaboration status', () => {
     expect(closeReasonFromCode(4403)).toBe('forbidden');
     expect(closeReasonFromCode(4409)).toBe('permissions-changed');
     expect(closeReasonFromCode(1006)).toBe('other');
+    expect(closeReasonFromCode(4413)).toBe('too-large');
+    expect(closeReasonFromCode(4529)).toBe('other');
+  });
+
+  it('explains a page that hit its size limit', () => {
+    expect(describeStatus(status({ state: 'closed', closeReason: 'too-large' }))).toMatchObject({ label: 'Page too large', tone: 'error' });
   });
 
   it('shows saved, saving and offline states', () => {

@@ -1,4 +1,4 @@
-import { Body, Controller, Get, HttpCode, HttpStatus, Post, Req } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Post, Req } from '@nestjs/common';
 import { ApiBearerAuth, ApiOkResponse, ApiTags, ApiTooManyRequestsResponse } from '@nestjs/swagger';
 import { Throttle } from '@nestjs/throttler';
 import type { Request } from 'express';
@@ -9,6 +9,7 @@ import { THROTTLE } from '../../constants/index.js';
 import { trackByRefreshToken, trackByUser } from '../../infrastructure/throttler/throttle-trackers.js';
 import { AuthService } from './auth.service.js';
 import { AuthTokensDto } from './dto/auth-tokens.dto.js';
+import { CollabTicketDto, CollabTicketRequestDto } from './dto/collab-ticket.dto.js';
 import { LoginDto } from './dto/login.dto.js';
 import { RefreshTokenDto } from './dto/refresh-token.dto.js';
 import { RegisterDto } from './dto/register.dto.js';
@@ -56,6 +57,15 @@ export class AuthController {
   @HttpCode(HttpStatus.NO_CONTENT)
   logout(@Body() dto: RefreshTokenDto): Promise<void> {
     return this.authService.logout(dto.refreshToken);
+  }
+
+  @ApiBearerAuth()
+  @Post('collab-ticket')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { ...THROTTLE.COLLAB_TICKET, getTracker: trackByUser } })
+  @ApiOkResponse({ type: CollabTicketDto, description: 'Ticket for opening a WebSocket to the collab gateway' })
+  collabTicket(@Headers('authorization') authorization: string | undefined, @Body() dto: CollabTicketRequestDto): Promise<CollabTicketDto> {
+    return this.authService.collabTicket(authorization, dto.documentId);
   }
 
   @ApiBearerAuth()

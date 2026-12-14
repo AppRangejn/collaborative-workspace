@@ -1,4 +1,4 @@
-import { HttpStatus, Injectable, Logger } from '@nestjs/common';
+import { HttpStatus, Injectable, Logger, UnauthorizedException } from '@nestjs/common';
 import argon2 from 'argon2';
 import { AppException, ErrorCode, NotFoundAppException } from '../../common/exceptions/index.js';
 import { normalizeEmail } from '../../common/utils/normalize.util.js';
@@ -10,7 +10,7 @@ import { RegisterDto } from './dto/register.dto.js';
 import { toUserDto, UserDto } from './dto/user.dto.js';
 import { LoginAttemptsService } from './login-attempts.service.js';
 import { RefreshContext, RefreshTokenService } from './refresh-token.service.js';
-import { AccessTokenService } from './tokens/access-token.service.js';
+import { AccessTokenService, type IssuedCollabTicket } from './tokens/access-token.service.js';
 
 const DUMMY_HASH_INPUT = 'collab-docs-timing-equaliser';
 
@@ -69,6 +69,13 @@ export class AuthService {
       refreshTokenExpiresAt: rotated.expiresAt.toISOString(),
       user: toUserDto(user),
     };
+  }
+
+  async collabTicket(authorization: string | undefined, documentId: string): Promise<IssuedCollabTicket> {
+    const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : '';
+    const verified = await this.accessTokens.verifyWithExpiry(token);
+    if (!verified?.expiresAt) throw new UnauthorizedException('Missing or invalid access token');
+    return this.accessTokens.signCollabTicket(verified.user, documentId, verified.expiresAt);
   }
 
   logout(refreshToken: string): Promise<void> {

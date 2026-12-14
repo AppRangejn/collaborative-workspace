@@ -1,6 +1,8 @@
+import { JwtService } from '@nestjs/jwt';
 import { WebsocketProvider } from 'y-websocket';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
+import { AccessTokenService } from '../../../src/modules/auth/tokens/access-token.service.js';
 import { waitFor } from './wait-for.js';
 
 export interface CollabClient {
@@ -11,14 +13,26 @@ export interface CollabClient {
   destroy(): void;
 }
 
+export async function collabTicket(accessToken: string, documentId: string): Promise<string> {
+  const tokens = new AccessTokenService(new JwtService(), { accessSecret: process.env.JWT_ACCESS_SECRET, accessTtlSeconds: 0 } as never);
+  const verified = await tokens.verifyWithExpiry(accessToken);
+  if (!verified?.expiresAt) throw new Error('A valid access token is required to issue a collab ticket');
+  return (await tokens.signCollabTicket(verified.user, documentId, verified.expiresAt)).ticket;
+}
+
 export function connectCollab(collabUrl: string, documentId: string, token: string, shareToken?: string): CollabClient {
   const doc = new Y.Doc();
   const closeCodes: number[] = [];
   const provider = new WebsocketProvider(collabUrl, documentId, doc, {
-    params: shareToken ? { token, share: shareToken } : { token },
+    params: shareToken ? { share: shareToken } : {},
     WebSocketPolyfill: WebSocket as unknown as typeof globalThis.WebSocket,
     disableBc: true,
     maxBackoffTime: 200,
+    connect: false,
+  });
+  void collabTicket(token, documentId).then((ticket) => {
+    provider.params = { ...provider.params, ticket };
+    provider.connect();
   });
   provider.on('connection-close', (event: CloseEvent | null) => {
     if (event) closeCodes.push(event.code);

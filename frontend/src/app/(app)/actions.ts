@@ -3,7 +3,7 @@
 import { refresh } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { runAction, type ActionResult } from '@/lib/api/action-result';
-import { api } from '@/lib/api/server';
+import { api, apiPath } from '@/lib/api/server';
 import type {
   AssignableRole,
   CheckoutSession,
@@ -35,17 +35,17 @@ export async function createWorkspace(_previous: ActionResult<Workspace> | null,
 }
 
 export async function renameWorkspace(workspaceId: string, _previous: ActionResult<Workspace> | null, formData: FormData): Promise<ActionResult<Workspace>> {
-  const result = await runAction(() => api.patch<Workspace>(`/workspaces/${workspaceId}`, { name: text(formData, 'name') }), 'Workspace renamed.');
+  const result = await runAction(() => api.patch<Workspace>(apiPath`/workspaces/${workspaceId}`, { name: text(formData, 'name') }), 'Workspace renamed.');
   if (result.ok) refresh();
   return result;
 }
 
 export async function deleteWorkspace(workspaceId: string, _previous: ActionResult | null, formData: FormData): Promise<ActionResult> {
-  const workspace = await api.get<Workspace>(`/workspaces/${workspaceId}`);
+  const workspace = await api.get<Workspace>(apiPath`/workspaces/${workspaceId}`);
   if (text(formData, 'confirm') !== workspace.name) {
     return { ok: false, error: 'Type the workspace name exactly to confirm.', code: 'VALIDATION_FAILED' };
   }
-  const result = await runAction(() => api.delete<undefined>(`/workspaces/${workspaceId}`));
+  const result = await runAction(() => api.delete<undefined>(apiPath`/workspaces/${workspaceId}`));
   if (result.ok) redirect('/workspaces');
   return result;
 }
@@ -53,7 +53,7 @@ export async function deleteWorkspace(workspaceId: string, _previous: ActionResu
 export async function inviteMember(workspaceId: string, _previous: ActionResult<Invitation> | null, formData: FormData): Promise<ActionResult<Invitation>> {
   const email = text(formData, 'email');
   const result = await runAction(
-    () => api.post<Invitation>(`/workspaces/${workspaceId}/invitations`, { email, role: role(formData) }),
+    () => api.post<Invitation>(apiPath`/workspaces/${workspaceId}/invitations`, { email, role: role(formData) }),
     `Invitation sent to ${email}.`,
   );
   if (result.ok) refresh();
@@ -61,31 +61,31 @@ export async function inviteMember(workspaceId: string, _previous: ActionResult<
 }
 
 export async function revokeInvitation(workspaceId: string, invitationId: string): Promise<ActionResult> {
-  const result = await runAction(() => api.delete<undefined>(`/workspaces/${workspaceId}/invitations/${invitationId}`));
+  const result = await runAction(() => api.delete<undefined>(apiPath`/workspaces/${workspaceId}/invitations/${invitationId}`));
   if (result.ok) refresh();
   return result;
 }
 
 export async function changeMemberRole(workspaceId: string, userId: string, _previous: ActionResult | null, formData: FormData): Promise<ActionResult> {
-  const result = await runAction(() => api.patch<undefined>(`/workspaces/${workspaceId}/members/${userId}`, { role: role(formData) }), 'Role updated.');
+  const result = await runAction(() => api.patch<undefined>(apiPath`/workspaces/${workspaceId}/members/${userId}`, { role: role(formData) }), 'Role updated.');
   if (result.ok) refresh();
   return result;
 }
 
 export async function removeMember(workspaceId: string, userId: string): Promise<ActionResult> {
-  const result = await runAction(() => api.delete<undefined>(`/workspaces/${workspaceId}/members/${userId}`));
+  const result = await runAction(() => api.delete<undefined>(apiPath`/workspaces/${workspaceId}/members/${userId}`));
   if (result.ok) refresh();
   return result;
 }
 
 export async function acceptInvitation(invitationId: string): Promise<ActionResult> {
-  const result = await runAction(() => api.post<Workspace>(`/invitations/${invitationId}/accept`));
+  const result = await runAction(() => api.post<Workspace>(apiPath`/invitations/${invitationId}/accept`));
   if (result.ok) redirect(`/w/${result.data.id}`);
   return { ok: false, error: result.error, code: result.code };
 }
 
 export async function declineInvitation(invitationId: string): Promise<ActionResult> {
-  const result = await runAction(() => api.post<undefined>(`/invitations/${invitationId}/decline`));
+  const result = await runAction(() => api.post<undefined>(apiPath`/invitations/${invitationId}/decline`));
   if (result.ok) refresh();
   return result;
 }
@@ -103,7 +103,7 @@ export async function openShareLink(token: string): Promise<ActionResult> {
 }
 
 export async function restoreDocument(workspaceId: string, documentId: string): Promise<ActionResult> {
-  const result = await runAction(() => api.post<DocumentDetails>(`/documents/${documentId}/restore`));
+  const result = await runAction(() => api.post<DocumentDetails>(apiPath`/documents/${documentId}/restore`));
   if (result.ok) redirect(`/w/${workspaceId}/d/${documentId}`);
   return { ok: false, error: result.error, code: result.code };
 }
@@ -111,20 +111,20 @@ export async function restoreDocument(workspaceId: string, documentId: string): 
 export async function startCheckout(workspaceId: string, _previous: ActionResult | null, formData: FormData): Promise<ActionResult> {
   const plan = text(formData, 'plan');
   if (!(PLANS as readonly string[]).includes(plan)) return { ok: false, error: 'Choose a paid plan.', code: 'VALIDATION_FAILED' };
-  const result = await runAction(() => api.post<CheckoutSession>(`/workspaces/${workspaceId}/billing/checkout`, { plan }));
+  const result = await runAction(() => api.post<CheckoutSession>(apiPath`/workspaces/${workspaceId}/billing/checkout`, { plan }));
   if (result.ok) redirect(`/billing/checkout/${result.data.id}`);
   return { ok: false, error: result.error, code: result.code };
 }
 
 export async function payCheckout(sessionId: string, _previous: ActionResult<ProviderDelivery> | null): Promise<ActionResult<ProviderDelivery>> {
-  const result = await runAction(() => api.post<ProviderDelivery>(`/billing/checkout-sessions/${sessionId}/pay`));
+  const result = await runAction(() => api.post<ProviderDelivery>(apiPath`/billing/checkout-sessions/${sessionId}/pay`));
   if (result.ok) refresh();
   return result;
 }
 
 export async function cancelSubscription(workspaceId: string, _previous: ActionResult<ProviderDelivery> | null): Promise<ActionResult<ProviderDelivery>> {
   const result = await runAction(
-    () => api.post<ProviderDelivery>(`/workspaces/${workspaceId}/billing/cancel`),
+    () => api.post<ProviderDelivery>(apiPath`/workspaces/${workspaceId}/billing/cancel`),
     'Cancellation sent. The plan switches to Free once the provider confirms it.',
   );
   if (result.ok) refresh();
@@ -133,7 +133,7 @@ export async function cancelSubscription(workspaceId: string, _previous: ActionR
 
 export async function redeliverEvent(eventId: string, _previous: ActionResult<ProviderDelivery> | null): Promise<ActionResult<ProviderDelivery>> {
   const result = await runAction(
-    () => api.post<ProviderDelivery>(`/billing/mock-provider/events/${eventId}/redeliver`),
+    () => api.post<ProviderDelivery>(apiPath`/billing/mock-provider/events/${eventId}/redeliver`),
     'The same webhook event was delivered again. It is recognised as a duplicate and applied only once.',
   );
   if (result.ok) refresh();
@@ -141,7 +141,7 @@ export async function redeliverEvent(eventId: string, _previous: ActionResult<Pr
 }
 
 export async function markNotificationRead(notificationId: string): Promise<void> {
-  await api.post(`/notifications/${notificationId}/read`);
+  await api.post(apiPath`/notifications/${notificationId}/read`);
   refresh();
 }
 

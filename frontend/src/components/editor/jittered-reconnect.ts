@@ -14,6 +14,7 @@ type ReconnectingProvider = Pick<
 >;
 
 interface Scheduler {
+  connect?: () => void;
   random?: () => number;
   setTimeout?: (callback: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -30,9 +31,11 @@ export function jitterReconnects(provider: ReconnectingProvider, scheduler: Sche
   const cancel = scheduler.clearTimeout ?? ((timer: ReturnType<typeof setTimeout>) => clearTimeout(timer));
   let timer: ReturnType<typeof setTimeout> | null = null;
 
+  const connect = scheduler.connect ?? (() => provider.connect());
+
   const reconnect = () => {
     timer = null;
-    provider.connect();
+    connect();
   };
 
   const onClose = (event: CloseEvent | null) => {

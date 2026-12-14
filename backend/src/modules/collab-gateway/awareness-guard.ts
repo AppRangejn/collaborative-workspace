@@ -1,5 +1,6 @@
 import * as decoding from 'lib0/decoding';
 import * as encoding from 'lib0/encoding';
+import { AWARENESS_STATE_MAX_BYTES } from '../../constants/index.js';
 
 export interface AwarenessOwner {
   displayName: string;
@@ -15,6 +16,7 @@ const isRecord = (value: unknown): value is Record<string, unknown> =>
 
 function sanitizeState(raw: string, owner: AwarenessOwner): string | null {
   if (raw === 'null') return raw;
+  if (raw.length > AWARENESS_STATE_MAX_BYTES) return null;
   let state: unknown;
   try {
     state = JSON.parse(raw);
@@ -24,7 +26,7 @@ function sanitizeState(raw: string, owner: AwarenessOwner): string | null {
   if (!isRecord(state)) return null;
   const user = isRecord(state.user) ? state.user : {};
   const color = typeof user.color === 'string' && COLOR.test(user.color) ? user.color : DEFAULT_COLOR;
-  return JSON.stringify({ ...state, user: { name: owner.displayName, color } });
+  return JSON.stringify({ user: { name: owner.displayName, color }, ...(state.cursor !== undefined && { cursor: state.cursor }) });
 }
 
 export function sanitizeAwarenessUpdate<T extends AwarenessOwner>(

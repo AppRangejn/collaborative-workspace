@@ -6,20 +6,20 @@ import * as Y from 'yjs';
 import { closeReasonFromCode, type CollabStatus } from './collab-status';
 import { jitterReconnects, RECONNECT_MAX_MS } from './jittered-reconnect';
 
-const TOKEN_REFRESH_MS = 4 * 60 * 1000;
-
 interface Options {
   collabUrl: string;
   documentId: string;
-  initialToken: string;
   shareToken?: string;
 }
 
-async function fetchSocketToken(): Promise<string | null> {
+export async function fetchCollabTicket(documentId: string): Promise<string | null> {
   try {
-    const response = await fetch('/api/auth/socket-token', { cache: 'no-store', credentials: 'same-origin' });
+    const response = await fetch(`/api/auth/collab-ticket?documentId=${encodeURIComponent(documentId)}`, {
+      cache: 'no-store',
+      credentials: 'same-origin',
+    });
     if (!response.ok) return null;
-    return ((await response.json()) as { token: string }).token;
+    return ((await response.json()) as { ticket: string }).ticket;
   } catch {
     return null;
   }
@@ -31,14 +31,13 @@ export interface CollabSession {
   status: CollabStatus;
 }
 
-export function useCollabSession({ collabUrl, documentId, initialToken, shareToken }: Options): CollabSession {
+export function useCollabSession({ collabUrl, documentId, shareToken }: Options): CollabSession {
   const session = useMemo(() => {
     const doc = new Y.Doc();
-    const params: Record<string, string> = { token: initialToken };
-    if (shareToken) params.share = shareToken;
+    const params: Record<string, string> = shareToken ? { share: shareToken } : {};
     const provider = new WebsocketProvider(collabUrl, documentId, doc, { params, connect: false, maxBackoffTime: RECONNECT_MAX_MS });
     return { doc, provider };
-  }, [collabUrl, documentId, initialToken, shareToken]);
+  }, [collabUrl, documentId, shareToken]);
 
   const [status, setStatus] = useState<CollabStatus>({ state: 'connecting', closeReason: null, hasUnsyncedChanges: false });
   const pendingLocal = useRef(false);
@@ -46,18 +45,21 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
   useEffect(() => {
     const { doc, provider } = session;
     let online = typeof navigator === 'undefined' ? true : navigator.onLine;
-    const reconnects = jitterReconnects(provider);
+    let disposed = false;
+    const connectWithTicket = () => {
+      void fetchCollabTicket(provider.roomname).then((ticket) => {
+        if (disposed) return;
+        if (ticket) provider.params = { ...provider.params, ticket };
+        provider.connect();
+      });
+    };
+    const reconnects = jitterReconnects(provider, { connect: connectWithTicket });
 
     const update = (patch: Partial<CollabStatus>) => setStatus((previous) => ({ ...previous, ...patch }));
     const computeState = () => {
       if (!online || (!provider.wsconnected && provider.wsUnsuccessfulReconnects > 0)) return 'offline' as const;
       if (provider.synced) return 'synced' as const;
       return 'connecting' as const;
-    };
-
-    const refreshToken = async () => {
-      const token = await fetchSocketToken();
-      if (token) provider.params = { ...provider.params, token };
     };
 
     const onStatus = () => update({ state: computeState() });
@@ -72,17 +74,11 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
         update({ hasUnsyncedChanges: true });
       }
     };
-    const onConnectionClose = () => {
-      void refreshToken();
-      update({ state: computeState() });
-    };
+    const onConnectionClose = () => update({ state: computeState() });
     const onClosed = ({ code }: { code: number }) => update({ state: 'closed', closeReason: closeReasonFromCode(code) });
     const onOnline = () => {
       online = true;
-      void refreshToken().then(() => {
-        if (reconnects.reconnectNow()) return;
-        if (provider.shouldConnect && !provider.wsconnected) provider.connect();
-      });
+      if (!reconnects.reconnectNow() && provider.shouldConnect && !provider.wsconnected) connectWithTicket();
       update({ state: computeState() });
     };
     const onOffline = () => {
@@ -97,11 +93,10 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
     doc.on('update', onLocalUpdate);
     window.addEventListener('online', onOnline);
     window.addEventListener('offline', onOffline);
-    const tokenTimer = window.setInterval(() => void refreshToken(), TOKEN_REFRESH_MS);
-    provider.connect();
+    connectWithTicket();
 
     return () => {
-      window.clearInterval(tokenTimer);
+      disposed = true;
       reconnects.dispose();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);

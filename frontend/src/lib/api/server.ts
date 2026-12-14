@@ -14,7 +14,26 @@ interface RequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
 }
 
+const PATH_VALUE = /^[A-Za-z0-9_-]{1,128}$/;
+const UNSAFE_SEGMENT = /^\.{1,2}$|%2e|%2f|%5c|\\/i;
+
+const notFound = () => new ApiError(404, { code: 'NOT_FOUND', message: 'Not found' });
+
+export function apiPath(strings: TemplateStringsArray, ...values: string[]): string {
+  return strings.reduce((path, part, index) => {
+    const value: unknown = values[index - 1];
+    if (typeof value !== 'string' || !PATH_VALUE.test(value)) throw notFound();
+    return `${path}${value}${part}`;
+  });
+}
+
+export function isSafeApiPath(path: string): boolean {
+  const [pathname = ''] = path.split('?');
+  return pathname.startsWith('/') && !pathname.split('/').some((segment) => UNSAFE_SEGMENT.test(segment));
+}
+
 async function request<T>(method: Method, path: string, options: RequestOptions = {}): Promise<T> {
+  if (!isSafeApiPath(path)) throw notFound();
   const headers: Record<string, string> = await forwardedRequestHeaders();
   if (!options.anonymous) {
     const token = await readAccessToken();

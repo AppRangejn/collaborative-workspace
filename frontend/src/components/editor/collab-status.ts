@@ -1,6 +1,6 @@
 export type ConnectionState = 'connecting' | 'synced' | 'offline' | 'closed';
 
-export type CloseReason = 'unauthorized' | 'forbidden' | 'not-found' | 'deleted' | 'permissions-changed' | 'other';
+export type CloseReason = 'unauthorized' | 'forbidden' | 'not-found' | 'deleted' | 'permissions-changed' | 'too-large' | 'other';
 
 export const CLOSE_CODES: Readonly<Record<number, CloseReason>> = {
   4401: 'unauthorized',
@@ -8,6 +8,7 @@ export const CLOSE_CODES: Readonly<Record<number, CloseReason>> = {
   4404: 'not-found',
   4409: 'permissions-changed',
   4410: 'deleted',
+  4413: 'too-large',
 };
 
 export const closeReasonFromCode = (code: number): CloseReason => CLOSE_CODES[code] ?? 'other';
@@ -28,6 +29,12 @@ export function describeStatus(status: CollabStatus): { label: string; tone: 'ok
         return { label: 'Access revoked', tone: 'error', detail: 'You no longer have access to this page.' };
       case 'permissions-changed':
         return { label: 'Permissions changed', tone: 'warn', detail: 'Your access level changed. Reloading…' };
+      case 'too-large':
+        return {
+          label: 'Page too large',
+          tone: 'error',
+          detail: 'This page reached its size limit, so the last change was not saved. Split it into subpages to keep editing.',
+        };
       case 'unauthorized':
         return { label: 'Signed out', tone: 'error', detail: 'Your session expired. Sign in again to keep editing.' };
       default:

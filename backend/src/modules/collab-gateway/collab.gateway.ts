@@ -6,7 +6,12 @@ import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { appConfig } from '../../config/index.js';
 import { TokenBucket } from '../../common/utils/token-bucket.js';
-import { COLLAB_HANDSHAKE_BURST, COLLAB_HANDSHAKES_PER_SECOND, COLLAB_WS_PATH } from '../../constants/index.js';
+import {
+  COLLAB_HANDSHAKE_BURST,
+  COLLAB_HANDSHAKES_PER_SECOND,
+  COLLAB_MAX_MESSAGE_BYTES,
+  COLLAB_WS_PATH,
+} from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { AccessTokenService } from '../auth/tokens/access-token.service.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
@@ -15,11 +20,10 @@ import { CollabMetrics } from './collab.metrics.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEARTBEAT_MS = 30_000;
-const MAX_PAYLOAD_BYTES = 5 * 1024 * 1024;
 
 interface UpgradeTarget {
   documentId: string;
-  token: string | null;
+  ticket: string | null;
   shareToken: string | undefined;
 }
 
@@ -35,7 +39,7 @@ export function parseUpgradeTarget(url: string | undefined): UpgradeTarget | nul
   if (!UUID.test(documentId)) return null;
   return {
     documentId,
-    token: parsed.searchParams.get('token'),
+    ticket: parsed.searchParams.get('ticket'),
     shareToken: parsed.searchParams.get('share') ?? undefined,
   };
 }
@@ -43,7 +47,7 @@ export function parseUpgradeTarget(url: string | undefined): UpgradeTarget | nul
 @Injectable()
 export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(CollabGateway.name);
-  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES });
+  private readonly wss = new WebSocketServer({ noServer: true, maxPayload: COLLAB_MAX_MESSAGE_BYTES });
   private readonly alive = new WeakMap<WebSocket, boolean>();
   private readonly handshakes = new TokenBucket(COLLAB_HANDSHAKES_PER_SECOND, COLLAB_HANDSHAKE_BURST);
   private heartbeat: NodeJS.Timeout | null = null;
@@ -86,7 +90,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
       return rejectUpgrade(socket, 503, 'Service Unavailable', `Retry-After: ${this.handshakes.retryAfterSeconds()}\r\n`);
     }
 
-    const verified = target.token ? await this.tokens.verifyWithExpiry(target.token) : null;
+    const verified = target.ticket ? await this.tokens.verifyCollabTicket(target.ticket, target.documentId) : null;
     if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');
     const { user, expiresAt: tokenExpiresAt } = verified;
 

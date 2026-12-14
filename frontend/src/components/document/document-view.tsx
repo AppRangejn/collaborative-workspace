@@ -19,7 +19,6 @@ type PanelName = 'comments' | 'history' | 'share' | null;
 export interface DocumentViewProps {
   document: DocumentDetails;
   collabUrl: string;
-  socketToken: string;
   shareToken?: string;
   currentUser: { id: string; name: string };
   mentionCandidates: UserRef[];
@@ -32,9 +31,9 @@ const LEVEL_LABEL: Record<DocumentDetails['permissions']['level'], string> = {
   EDIT: 'Can edit',
 };
 
-export function DocumentView({ document, collabUrl, socketToken, shareToken, currentUser, mentionCandidates }: DocumentViewProps) {
+export function DocumentView({ document, collabUrl, shareToken, currentUser, mentionCandidates }: DocumentViewProps) {
   const router = useRouter();
-  const { doc, provider, status } = useCollabSession({ collabUrl, documentId: document.id, initialToken: socketToken, shareToken });
+  const { doc, provider, status } = useCollabSession({ collabUrl, documentId: document.id, shareToken });
   const users = usePresence(provider);
   const [panel, setPanel] = useState<PanelName>(null);
   const [editor, setEditor] = useState<Editor | null>(null);

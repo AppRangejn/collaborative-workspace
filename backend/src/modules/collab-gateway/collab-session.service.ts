@@ -8,8 +8,14 @@ import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { collabConfig } from '../../config/index.js';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter.js';
+import { TokenBucket } from '../../common/utils/token-bucket.js';
 import { sha256Hex } from '../../common/utils/crypto.util.js';
 import {
+  COLLAB_INBOUND_BYTES_BURST,
+  COLLAB_INBOUND_BYTES_PER_SECOND,
+  COLLAB_INBOUND_MESSAGE_BURST,
+  COLLAB_INBOUND_MESSAGES_PER_SECOND,
+  COLLAB_MAX_DOCUMENT_BYTES,
   COLLAB_PERSIST_MAX_WAIT_MS,
   COLLAB_PUBLISH_BATCH_MS,
   COLLAB_REMOTE_CONFIRM_MS,
@@ -47,12 +53,14 @@ export interface CollabConnection {
   accessTimer?: NodeJS.Timeout | null;
   tokenExpiresAt?: Date | null;
   tokenTimer?: NodeJS.Timeout | null;
+  inbound?: { messages: TokenBucket; bytes: TokenBucket };
 }
 
 interface Session {
   documentId: string;
   workspaceId: string;
   doc: Y.Doc;
+  approxBytes: number;
   awareness: awarenessProtocol.Awareness;
   connections: Map<WebSocket, CollabConnection>;
   awarenessOwners: Map<number, CollabConnection>;
@@ -131,6 +139,10 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(session.idleTimer);
       session.idleTimer = null;
     }
+    connection.inbound ??= {
+      messages: new TokenBucket(COLLAB_INBOUND_MESSAGES_PER_SECOND, COLLAB_INBOUND_MESSAGE_BURST),
+      bytes: new TokenBucket(COLLAB_INBOUND_BYTES_PER_SECOND, COLLAB_INBOUND_BYTES_BURST),
+    };
     session.connections.set(connection.socket, connection);
     this.metrics.connections.inc();
 
@@ -189,6 +201,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       documentId,
       workspaceId,
       doc,
+      approxBytes: Y.encodeStateAsUpdate(doc).byteLength,
       awareness,
       connections: new Map(),
       awarenessOwners: new Map(),
@@ -228,6 +241,11 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   }
 
   private onMessage(session: Session, connection: CollabConnection, data: Uint8Array): void {
+    if (connection.inbound && !(connection.inbound.messages.tryTake() && connection.inbound.bytes.tryTake(data.byteLength))) {
+      this.logger.warn({ event: 'collab.inbound_rate_limited', documentId: session.documentId, userId: connection.userId });
+      connection.socket.close(WS_CLOSE.RATE_LIMITED, 'Too many messages');
+      return;
+    }
     try {
       const decoder = decoding.createDecoder(data);
       const messageType = decoding.readVarUint(decoder);
@@ -269,9 +287,22 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
         this.metrics.updatesRejected.inc();
         return;
       }
+      if (!this.fitsDocumentLimit(session, update.byteLength)) {
+        this.metrics.updatesRejected.inc();
+        this.logger.warn({ event: 'collab.document_too_large', documentId: session.documentId, userId: connection.userId });
+        connection.socket.close(WS_CLOSE.DOCUMENT_TOO_LARGE, 'Document is too large');
+        return;
+      }
       Y.applyUpdate(session.doc, update, connection);
+      session.approxBytes += update.byteLength;
       this.metrics.updatesApplied.inc();
     }
+  }
+
+  private fitsDocumentLimit(session: Session, incoming: number): boolean {
+    if (session.approxBytes + incoming <= COLLAB_MAX_DOCUMENT_BYTES) return true;
+    session.approxBytes = Y.encodeStateAsUpdate(session.doc).byteLength;
+    return session.approxBytes + incoming <= COLLAB_MAX_DOCUMENT_BYTES;
   }
 
   private onDocUpdate(session: Session, update: Uint8Array, origin: unknown): void {
@@ -528,6 +559,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     if (!session || session.closed) return;
     const update = new Uint8Array(Buffer.from(event.update, 'base64'));
     Y.applyUpdate(session.doc, update, REMOTE_ORIGIN);
+    session.approxBytes += update.byteLength;
     if (event.stored) return;
     session.remotePending.set(sha256Hex(update), { update, receivedAt: Date.now() });
     this.scheduleRemoteCheck(session);

@@ -140,7 +140,7 @@ describe('WebSocket handshake rate limit', () => {
     const metrics = { handshakesThrottled: metric() };
     const gateway = new CollabGateway(
       {} as never,
-      { verifyWithExpiry: verify } as never,
+      { verifyCollabTicket: verify } as never,
       {} as never,
       {} as never,
       {} as never,
@@ -150,7 +150,7 @@ describe('WebSocket handshake rate limit', () => {
     const responses: string[] = [];
     const upgrade = (gateway as unknown as { handleUpgrade(req: unknown, socket: unknown, head: Buffer): Promise<void> }).handleUpgrade.bind(gateway);
     const socket = () => ({ write: (data: string) => responses.push(data), destroy: () => undefined });
-    const req = { url: '/collab/0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e5f?token=t', headers: {} };
+    const req = { url: '/collab/0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e5f?ticket=t', headers: {} };
 
     for (let i = 0; i < COLLAB_HANDSHAKE_BURST + 5; i++) await upgrade(req, socket(), Buffer.alloc(0));
 

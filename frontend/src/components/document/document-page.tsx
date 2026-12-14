@@ -1,7 +1,6 @@
 import { notFound } from 'next/navigation';
 import type { UserRef } from '@/lib/api/contracts';
 import { isApiError } from '@/lib/api/errors';
-import { readAccessToken } from '@/lib/auth/session';
 import { serverConfig } from '@/lib/config';
 import { getCurrentUser, getDocument, getMembers } from '@/lib/data/loaders';
 import { DocumentView } from './document-view';
@@ -25,7 +24,7 @@ export async function DocumentPage({ documentId, shareToken, workspaceId }: { do
   }
   if (workspaceId && document.workspaceId !== workspaceId) notFound();
 
-  const [user, token] = await Promise.all([getCurrentUser(), readAccessToken()]);
+  const user = await getCurrentUser();
   const candidates = await mentionCandidates(document.workspaceId, user.id);
 
   return (
@@ -33,7 +32,6 @@ export async function DocumentPage({ documentId, shareToken, workspaceId }: { do
       key={`${document.id}:${document.permissions.level}`}
       document={document}
       collabUrl={serverConfig.collabUrl}
-      socketToken={token ?? ''}
       shareToken={shareToken}
       currentUser={{ id: user.id, name: user.name }}
       mentionCandidates={candidates}
