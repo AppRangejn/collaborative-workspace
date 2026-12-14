@@ -155,6 +155,25 @@ describe('image attachments through MinIO presigned URLs', () => {
     expect((await owner.http.get(`/attachments/${referenced}/url`)).status).toBe(200);
   });
 
+  it('refuses to complete an upload whose bytes are not the declared image type', async () => {
+    const html = Buffer.from('<html><script>alert(document.cookie)</script></html>');
+    const created = await owner.http.post<UploadBody>(`/documents/${document.id}/attachments`, {
+      fileName: 'pixel.png',
+      mimeType: 'image/png',
+      sizeBytes: html.length,
+    });
+    expect(created.status).toBe(201);
+    const stored = await fetch(created.body.uploadUrl, { method: 'PUT', headers: created.body.uploadHeaders, body: html });
+    expect(stored.status).toBe(200);
+
+    const before = await storageBytes();
+    const complete = await owner.http.post<ApiError>(`/attachments/${created.body.attachment.id}/complete`);
+    expect(complete.status).toBe(422);
+    expect(complete.body.code).toBe('ATTACHMENT_INVALID');
+    expect(await storageBytes()).toBe(before);
+    expect((await owner.http.get<ApiError>(`/attachments/${created.body.attachment.id}/url`)).status).toBe(404);
+  });
+
   it('unfinished uploads reserve plan storage until they expire and are cleaned up', async () => {
     const tenMb = 10 * 1024 * 1024;
     const reserve = () =>
