@@ -1,4 +1,5 @@
 export const API_PREFIX = 'api';
+export const DEFAULT_DATABASE_POOL_SIZE = 10;
 export const API_DEFAULT_VERSION = '1';
 export const SWAGGER_PATH = 'api/docs';
 

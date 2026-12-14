@@ -41,6 +41,7 @@ describe('CrdtStoreService when the projection cannot be built', () => {
       persistDebounceMs: 0,
       compactionThreshold: 100,
       snapshotIntervalMs: 0,
+      flushConcurrency: 5,
     });
     const doc = new Y.Doc();
 

@@ -281,6 +281,7 @@ describe('presence is not echoed back to its sender', () => {
         persistDebounceMs: 50,
         snapshotIntervalMs: 3_600_000,
         compactionThreshold: 200,
+        flushConcurrency: 5,
       } as never,
     );
     const author = fakeSocket();

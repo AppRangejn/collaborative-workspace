@@ -7,6 +7,7 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { collabConfig } from '../../config/index.js';
+import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter.js';
 import { sha256Hex } from '../../common/utils/crypto.util.js';
 import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_REMOTE_CONFIRM_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
@@ -69,6 +70,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   private readonly sessions = new Map<string, Session>();
   private readonly loading = new Map<string, Promise<Session>>();
   private readonly closing = new Map<string, Promise<void>>();
+  private readonly flushLimiter: ConcurrencyLimiter;
 
   constructor(
     private readonly store: CrdtStoreService,
@@ -78,7 +80,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     private readonly bus: CollabBusService,
     private readonly metrics: CollabMetrics,
     @Inject(collabConfig.KEY) private readonly config: ConfigType<typeof collabConfig>,
-  ) {}
+  ) {
+    this.flushLimiter = new ConcurrencyLimiter(config.flushConcurrency);
+  }
 
   onModuleInit(): void {
     this.bus.on('document-update', (event) => this.onRemoteUpdate(event));
@@ -346,10 +350,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     let change;
     session.saving = true;
     try {
-      change = await this.store.persist(
-        session.documentId,
-        Y.mergeUpdates([...updates, ...unconfirmed.map(([, entry]) => entry.update)]),
-        editorId,
+      change = await this.flushLimiter.run(() =>
+        this.store.persist(
+          session.documentId,
+          Y.mergeUpdates([...updates, ...unconfirmed.map(([, entry]) => entry.update)]),
+          editorId,
+        ),
       );
       this.metrics.flushes.inc({ result: 'ok' });
     } catch (error) {

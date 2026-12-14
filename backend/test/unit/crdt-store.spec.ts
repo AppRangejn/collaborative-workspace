@@ -20,6 +20,7 @@ function setup(compactionThreshold = 100) {
     persistDebounceMs: 0,
     compactionThreshold,
     snapshotIntervalMs: 0,
+    flushConcurrency: 5,
   });
   return { db, store };
 }

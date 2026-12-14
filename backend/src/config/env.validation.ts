@@ -55,6 +55,12 @@ export class EnvironmentVariables {
   @IsUrl({ protocols: ['postgres', 'postgresql'], require_tld: false })
   DATABASE_URL: string;
 
+  @IsOptional()
+  @IsInt()
+  @Min(2)
+  @Max(100)
+  DATABASE_POOL_SIZE?: number;
+
   @IsUrl({ protocols: ['redis', 'rediss'], require_tld: false })
   REDIS_URL: string;
 

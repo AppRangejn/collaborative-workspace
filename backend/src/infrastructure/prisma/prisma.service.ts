@@ -12,7 +12,7 @@ export class PrismaService
   constructor(
     @Inject(databaseConfig.KEY) config: ConfigType<typeof databaseConfig>,
   ) {
-    super({ adapter: new PrismaPg({ connectionString: config.url }) });
+    super({ adapter: new PrismaPg({ connectionString: config.url, max: config.poolSize }) });
   }
 
   async onModuleInit(): Promise<void> {

@@ -2,6 +2,7 @@ import { Inject, Injectable, Logger } from '@nestjs/common';
 import type { ConfigType } from '@nestjs/config';
 import * as Y from 'yjs';
 import { collabConfig } from '../../../config/index.js';
+import { COLLAB_TX_MAX_WAIT_MS, COLLAB_TX_TIMEOUT_MS } from '../../../constants/index.js';
 import { sha256Hex } from '../../../common/utils/crypto.util.js';
 import { Prisma } from '../../../generated/prisma/client.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
@@ -23,6 +24,8 @@ export interface PersistedChange {
   stored: boolean;
   publicationSlug: string | null;
 }
+
+const CRDT_TX_OPTIONS = { maxWait: COLLAB_TX_MAX_WAIT_MS, timeout: COLLAB_TX_TIMEOUT_MS };
 
 @Injectable()
 export class CrdtStoreService {
@@ -103,7 +106,7 @@ export class CrdtStoreService {
       } finally {
         doc.destroy();
       }
-    });
+    }, CRDT_TX_OPTIONS);
   }
 
   async compact(documentId: string): Promise<void> {
@@ -115,7 +118,7 @@ export class CrdtStoreService {
       } finally {
         doc.destroy();
       }
-    });
+    }, CRDT_TX_OPTIONS);
   }
 
   private async loadInTransaction(tx: Tx, documentId: string): Promise<{ doc: Y.Doc; updates: { id: bigint }[] }> {

@@ -75,7 +75,7 @@ function instance(id: string, hub: Hub, base: Uint8Array) {
     {} as never,
     bus as never,
     { sessions: metric(), connections: metric(), updatesApplied: metric(), updatesRejected: metric(), flushes: metric(), flushDuration: metric() } as never,
-    { persistDebounceMs: 50, snapshotIntervalMs: 3_600_000, compactionThreshold: 200 } as never,
+    { persistDebounceMs: 50, snapshotIntervalMs: 3_600_000, compactionThreshold: 200, flushConcurrency: 5 } as never,
   );
   service.onModuleInit();
   return { service, store, bus };
