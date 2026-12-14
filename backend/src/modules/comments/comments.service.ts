@@ -181,11 +181,9 @@ export class CommentsService {
   }
 
   private async allowedMentions(documentId: string, authorId: string, userIds: string[] | undefined): Promise<string[]> {
-    const unique = [...new Set(userIds ?? [])].filter((id) => id !== authorId);
-    const checks = await Promise.all(
-      unique.map(async (id) => ((await this.access.resolve({ userId: id, documentId }))?.permissions.canView ? id : null)),
-    );
-    return checks.filter((id): id is string => id !== null);
+    const candidates = [...new Set(userIds ?? [])].filter((id) => id !== authorId);
+    const viewers = await this.access.viewersAmong(documentId, candidates);
+    return candidates.filter((id) => viewers.has(id));
   }
 
   private async notifyMentions(

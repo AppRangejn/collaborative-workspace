@@ -107,7 +107,20 @@ export class DocumentsService {
   async sharedWithMe(userId: string): Promise<SharedDocumentDto[]> {
     const shares = await this.prisma.documentShare.findMany({
       where: { userId, document: { deletedAt: null } },
-      include: { document: { include: { publication: { select: { slug: true } } } } },
+      select: {
+        level: true,
+        document: {
+          select: {
+            id: true,
+            workspaceId: true,
+            title: true,
+            icon: true,
+            position: true,
+            updatedAt: true,
+            publication: { select: { slug: true } },
+          },
+        },
+      },
       orderBy: { createdAt: 'desc' },
     });
     const memberOf = new Set(
@@ -136,6 +149,7 @@ export class DocumentsService {
       where: { workspaceId, deletedAt: { not: null } },
       orderBy: { deletedAt: 'desc' },
       take: 200,
+      select: { id: true, parentId: true, title: true, icon: true, position: true, updatedAt: true },
     });
     return documents.map((d) => ({
       id: d.id,

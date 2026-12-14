@@ -1,5 +1,11 @@
 name: collab-docs
 
+x-node-healthcheck: &node-healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 6
+  start_period: 20s
+
 x-backend-env: &backend-env
   APP_ENV: ${APP_ENV:?set APP_ENV in .env (cp .env.example .env)}
   API_PORT: ${API_PORT:?}
@@ -62,7 +68,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:?}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
       POSTGRES_DB: ${POSTGRES_DB:?}
-    ports: ['${POSTGRES_HOST_PORT:?}:5432']
+    ports: ['${INTERNAL_BIND_ADDRESS:-127.0.0.1}:${POSTGRES_HOST_PORT:?}:5432']
     volumes: [postgres-data:/var/lib/postgresql/data]
     healthcheck:
       test: ['CMD-SHELL', 'pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}']
@@ -73,7 +79,7 @@ services:
   redis:
     image: redis:7-alpine
     command: ['redis-server', '--appendonly', 'yes', '--maxmemory-policy', 'noeviction']
-    ports: ['${REDIS_HOST_PORT:?}:6379']
+    ports: ['${INTERNAL_BIND_ADDRESS:-127.0.0.1}:${REDIS_HOST_PORT:?}:6379']
     volumes: [redis-data:/data]
     healthcheck:
       test: ['CMD', 'redis-cli', 'ping']
@@ -117,7 +123,7 @@ services:
     environment:
       MINIO_ROOT_USER: ${S3_ACCESS_KEY:?}
       MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:?}
-    ports: ['${MINIO_HOST_PORT:?}:9000', '${MINIO_CONSOLE_HOST_PORT:?}:9001']
+    ports: ['${MINIO_HOST_PORT:?}:9000', '${INTERNAL_BIND_ADDRESS:-127.0.0.1}:${MINIO_CONSOLE_HOST_PORT:?}:9001']
     volumes: [minio-data:/data]
 
   migrate:
@@ -140,7 +146,10 @@ services:
     environment:
       <<: *backend-env
       QUEUE_WORKERS_ENABLED: 'false'
-    ports: ['${API_HOST_PORT:?}:${API_PORT:?}']
+    ports: ['${INTERNAL_BIND_ADDRESS:-127.0.0.1}:${API_HOST_PORT:?}:${API_PORT:?}']
+    healthcheck:
+      <<: *node-healthcheck
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:' + process.env.API_PORT + '/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
     depends_on: &app-depends-on
       pgbouncer: { condition: service_started }
       redis: { condition: service_healthy }
@@ -166,6 +175,9 @@ services:
       dockerfile: Dockerfile.collab
     environment: *backend-env
     ports: ['${COLLAB_HOST_PORT:?}:${COLLAB_PORT:?}']
+    healthcheck:
+      <<: *node-healthcheck
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:' + process.env.COLLAB_PORT + '/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
     depends_on:
       pgbouncer: { condition: service_started }
       redis: { condition: service_healthy }
@@ -186,8 +198,8 @@ services:
       FRONTEND_REVALIDATE_SECRET: ${FRONTEND_REVALIDATE_SECRET:?}
     ports: ['${FRONTEND_HOST_PORT:?}:3000']
     depends_on:
-      api: { condition: service_started }
-      collab: { condition: service_started }
+      api: { condition: service_healthy }
+      collab: { condition: service_healthy }
     restart: unless-stopped
 
 volumes:
