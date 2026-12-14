@@ -23,6 +23,7 @@ export async function startTestStack(): Promise<TestStack> {
   process.env.API_PORT = String(apiPort);
   process.env.COLLAB_PORT = String(collabPort);
   process.env.FRONTEND_URL = revalidation.url;
+  process.env.FRONTEND_INTERNAL_URL = revalidation.url;
 
   const [{ AppModule }, { CollabAppModule }, { configureApiApp }, { REDIS_CLIENT }] = await Promise.all([
     import('../../../src/app.module.js'),
