@@ -21,3 +21,4 @@ export const JOBS = {
 
 export const SEARCH_INDEX_DEBOUNCE_MS = 1_500;
 export const PAGE_REVALIDATION_DEBOUNCE_MS = 2_000;
+export const PAGE_REVALIDATION_FOLLOW_UP_MS = 5_000;

@@ -1,5 +1,9 @@
 import Image, { type ImageOptions } from '@tiptap/extension-image';
 
+const ATTACHMENT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const isAttachmentId = (value: unknown): value is string => typeof value === 'string' && ATTACHMENT_ID.test(value);
+
 export interface AttachmentImageOptions extends ImageOptions {
   resolveSrc: (attachmentId: string) => string;
 }
@@ -23,7 +27,7 @@ export const AttachmentImage = Image.extend<AttachmentImageOptions>({
         parseHTML: (element) => element.getAttribute('data-attachment-id'),
         renderHTML: (attributes) => {
           const id = attributes.attachmentId as unknown;
-          return typeof id === 'string' ? { 'data-attachment-id': id, src: resolveSrc(id) } : {};
+          return isAttachmentId(id) ? { 'data-attachment-id': id, src: resolveSrc(id) } : {};
         },
       },
       alt: {

@@ -4,6 +4,7 @@ import { Job } from 'bullmq';
 import { JOBS, QUEUES } from '../../constants/index.js';
 import { NotificationType, Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
+import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import type { CommentReplyJob, DocumentSharedJob, MentionJob, WorkspaceInvitationJob } from './jobs/notification-jobs.js';
 import { MockMailerService } from './mock-mailer.service.js';
 
@@ -14,6 +15,7 @@ export class NotificationsProcessor extends WorkerHost {
   constructor(
     private readonly prisma: PrismaService,
     private readonly mailer: MockMailerService,
+    private readonly access: DocumentAccessService,
   ) {
     super();
   }
@@ -56,9 +58,12 @@ export class NotificationsProcessor extends WorkerHost {
   }
 
   private async mention(data: MentionJob): Promise<void> {
-    const title = await this.documentTitle(data.documentId);
+    const [title, recipients] = await Promise.all([
+      this.documentTitle(data.documentId),
+      this.withAccess(data.documentId, data.userIds),
+    ]);
     await this.create(
-      data.userIds.map((userId) => ({
+      recipients.map((userId) => ({
         userId,
         type: NotificationType.MENTION,
         workspaceId: data.workspaceId,
@@ -82,7 +87,16 @@ export class NotificationsProcessor extends WorkerHost {
       this.prisma.commentMention.findMany({ where: { commentId: data.commentId }, select: { userId: true } }),
     ]);
     const skip = new Set([data.actorId, ...mentioned.map((m) => m.userId)]);
-    const recipients = participants.map((p) => p.authorId).filter((id): id is string => id !== null && !skip.has(id));
+    const candidates = participants.map((p) => p.authorId).filter((id): id is string => id !== null && !skip.has(id));
+    const recipients = await this.withAccess(data.documentId, candidates);
+    if (recipients.length < candidates.length) {
+      this.logger.log({
+        event: 'notifications.reply_recipients_without_access',
+        commentId: data.commentId,
+        skipped: candidates.length - recipients.length,
+        correlationId: data.correlationId,
+      });
+    }
     await this.create(
       recipients.map((userId) => ({
         userId,
@@ -125,6 +139,13 @@ export class NotificationsProcessor extends WorkerHost {
       duplicatesSkipped: rows.length - count,
       correlationId,
     });
+  }
+
+  private async withAccess(documentId: string, userIds: string[]): Promise<string[]> {
+    const checks = await Promise.all(
+      userIds.map(async (userId) => ((await this.access.resolve({ userId, documentId }))?.permissions.canView ? userId : null)),
+    );
+    return checks.filter((id): id is string => id !== null);
   }
 
   private async documentTitle(documentId: string): Promise<string> {

@@ -10,7 +10,7 @@ interface Profile {
 const PROFILES: Record<AppEnv, Profile> = {
   [AppEnv.Development]: { logLevel: 'debug', prettyLogs: true, swaggerEnabled: true },
   [AppEnv.Test]: { logLevel: 'warn', prettyLogs: false, swaggerEnabled: false },
-  [AppEnv.Staging]: { logLevel: 'info', prettyLogs: false, swaggerEnabled: true },
+  [AppEnv.Staging]: { logLevel: 'info', prettyLogs: false, swaggerEnabled: false },
   [AppEnv.Production]: { logLevel: 'info', prettyLogs: false, swaggerEnabled: false },
 };
 
@@ -40,5 +40,6 @@ export const appConfig = registerAs('app', () => {
     prettyLogs: parseBoolean(process.env.LOG_PRETTY) ?? profile.prettyLogs,
     swaggerEnabled: parseBoolean(process.env.SWAGGER_ENABLED) ?? profile.swaggerEnabled,
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+    metricsToken: process.env.METRICS_TOKEN || null,
   };
 });

@@ -8,10 +8,6 @@ export function trackByUser(req: Record<string, unknown>): Promise<string> {
   return Promise.resolve(request.user ? `user:${request.user.id}` : `ip:${clientIp(request)}`);
 }
 
-export function trackGlobally(): Promise<string> {
-  return Promise.resolve('global');
-}
-
 export function trackByRefreshToken(req: Record<string, unknown>): Promise<string> {
   const request = req as unknown as AuthenticatedRequest;
   const body = request.body as { refreshToken?: unknown } | undefined;

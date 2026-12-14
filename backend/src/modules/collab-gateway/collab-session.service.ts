@@ -7,7 +7,8 @@ import * as awarenessProtocol from 'y-protocols/awareness';
 import * as syncProtocol from 'y-protocols/sync';
 import * as Y from 'yjs';
 import { collabConfig } from '../../config/index.js';
-import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
+import { sha256Hex } from '../../common/utils/crypto.util.js';
+import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_REMOTE_CONFIRM_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import { sanitizeAwarenessUpdate } from './awareness-guard.js';
@@ -48,6 +49,8 @@ interface Session {
   connections: Map<WebSocket, CollabConnection>;
   awarenessOwners: Map<number, CollabConnection>;
   pending: Uint8Array[];
+  remotePending: Map<string, { update: Uint8Array; receivedAt: number }>;
+  remoteTimer: NodeJS.Timeout | null;
   pendingEditorId: string | null;
   firstPendingAt: number | null;
   flushTimer: NodeJS.Timeout | null;
@@ -78,6 +81,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     this.bus.on('document-update', (event) => this.onRemoteUpdate(event));
+    this.bus.on('updates-persisted', (event) => this.onRemotePersisted(event));
     this.bus.on('flush-request', (event) => this.onFlushRequest(event));
     this.bus.on('documents-deleted', (event) => this.onDocumentsDeleted(event));
     this.bus.on('access-changed', (event) => this.onAccessChanged(event));
@@ -175,6 +179,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       connections: new Map(),
       awarenessOwners: new Map(),
       pending: [],
+      remotePending: new Map(),
+      remoteTimer: null,
       pendingEditorId: null,
       firstPendingAt: null,
       flushTimer: null,
@@ -309,18 +315,19 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     session.flushTimer = setTimeout(() => void this.flushSession(session), delay);
   }
 
-  private flushSession(session: Session): Promise<boolean> {
-    const result = session.flushing.then(() => this.persistPending(session));
+  private flushSession(session: Session, includeAllRemote = false): Promise<boolean> {
+    const result = session.flushing.then(() => this.persistPending(session, includeAllRemote));
     session.flushing = result.then(() => undefined);
     return result;
   }
 
-  private async persistPending(session: Session): Promise<boolean> {
+  private async persistPending(session: Session, includeAllRemote: boolean): Promise<boolean> {
     if (session.flushTimer) {
       clearTimeout(session.flushTimer);
       session.flushTimer = null;
     }
-    if (session.pending.length === 0) return true;
+    const unconfirmed = this.unconfirmedRemote(session, includeAllRemote);
+    if (session.pending.length === 0 && unconfirmed.length === 0) return true;
 
     const updates = session.pending;
     const editorId = session.pendingEditorId;
@@ -331,7 +338,11 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     const end = this.metrics.flushDuration.startTimer();
     let change;
     try {
-      change = await this.store.persist(session.documentId, Y.mergeUpdates(updates), editorId);
+      change = await this.store.persist(
+        session.documentId,
+        Y.mergeUpdates([...updates, ...unconfirmed.map(([, entry]) => entry.update)]),
+        editorId,
+      );
       this.metrics.flushes.inc({ result: 'ok' });
     } catch (error) {
       session.pending = [...updates, ...session.pending];
@@ -345,6 +356,21 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       end();
     }
 
+    for (const [hash] of unconfirmed) session.remotePending.delete(hash);
+    if (unconfirmed.length > 0) {
+      this.logger.warn({ event: 'collab.remote_updates_persisted', documentId: session.documentId, updates: unconfirmed.length });
+    }
+    this.scheduleRemoteCheck(session);
+    void this.bus
+      .publish({
+        type: 'updates-persisted',
+        documentId: session.documentId,
+        hashes: [...updates.map((update) => sha256Hex(update)), ...unconfirmed.map(([hash]) => hash)],
+        origin: this.bus.instanceId,
+      })
+      .catch((error: unknown) => this.logger.warn({ event: 'collab.bus_publish_failed', error: String(error) }));
+    void this.bus.markLive(session.documentId, true).catch(() => undefined);
+
     try {
       await this.notifier.contentChanged(session.documentId, change.workspaceId, { treeChanged: change.titleChanged });
       await this.maybeSnapshot(session);
@@ -352,6 +378,21 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });
     }
     return true;
+  }
+
+  private unconfirmedRemote(session: Session, all: boolean): [string, { update: Uint8Array; receivedAt: number }][] {
+    const deadline = Date.now() - COLLAB_REMOTE_CONFIRM_MS;
+    return [...session.remotePending].filter(([, entry]) => all || entry.receivedAt <= deadline);
+  }
+
+  private scheduleRemoteCheck(session: Session): void {
+    if (session.remoteTimer || session.closed || session.remotePending.size === 0) return;
+    const oldest = Math.min(...[...session.remotePending.values()].map((entry) => entry.receivedAt));
+    const delay = Math.max(oldest + COLLAB_REMOTE_CONFIRM_MS - Date.now(), 0) + EXPIRY_GRACE_MS;
+    session.remoteTimer = setTimeout(() => {
+      session.remoteTimer = null;
+      void this.flushSession(session);
+    }, delay);
   }
 
   private async maybeSnapshot(session: Session): Promise<void> {
@@ -405,17 +446,19 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
   private async finishClose(session: Session, code: number, reason: string): Promise<void> {
     if (session.idleTimer) clearTimeout(session.idleTimer);
+    if (session.remoteTimer) clearTimeout(session.remoteTimer);
     for (let attempt = 1; attempt <= CLOSE_FLUSH_ATTEMPTS; attempt++) {
-      await this.flushSession(session).catch(() => undefined);
-      if (session.pending.length === 0) break;
+      await this.flushSession(session, true).catch(() => undefined);
+      if (session.pending.length === 0 && session.remotePending.size === 0) break;
       if (attempt < CLOSE_FLUSH_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, this.config.persistDebounceMs));
     }
     if (session.flushTimer) clearTimeout(session.flushTimer);
-    if (session.pending.length > 0) {
+    if (session.pending.length > 0 || session.remotePending.size > 0) {
       this.logger.error({
         event: 'collab.unsaved_updates_on_close',
         documentId: session.documentId,
         pendingUpdates: session.pending.length,
+        unconfirmedRemoteUpdates: session.remotePending.size,
         reason,
       });
     }
@@ -438,7 +481,18 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     if (event.origin === this.bus.instanceId) return;
     const session = this.sessions.get(event.documentId);
     if (!session || session.closed) return;
-    Y.applyUpdate(session.doc, Buffer.from(event.update, 'base64'), REMOTE_ORIGIN);
+    const update = new Uint8Array(Buffer.from(event.update, 'base64'));
+    Y.applyUpdate(session.doc, update, REMOTE_ORIGIN);
+    if (event.stored) return;
+    session.remotePending.set(sha256Hex(update), { update, receivedAt: Date.now() });
+    this.scheduleRemoteCheck(session);
+  }
+
+  private onRemotePersisted(event: CollabEventOf<'updates-persisted'>): void {
+    if (event.origin === this.bus.instanceId) return;
+    const session = this.sessions.get(event.documentId);
+    if (!session) return;
+    for (const hash of event.hashes) session.remotePending.delete(hash);
   }
 
   private async onSyncRequest(event: CollabEventOf<'sync-request'>): Promise<void> {

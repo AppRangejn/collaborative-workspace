@@ -1,4 +1,5 @@
 import {
+  CopyObjectCommand,
   CreateBucketCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
@@ -22,7 +23,15 @@ const ENSURE_BUCKET_MAX_DELAY_MS = 15_000;
 export interface StoredObject {
   sizeBytes: number;
   contentType: string | undefined;
+  etag: string | undefined;
 }
+
+export interface ListedObject {
+  key: string;
+  lastModified: Date;
+}
+
+export const UPLOADS_PREFIX = 'uploads/';
 
 @Injectable()
 export class StorageService implements OnApplicationBootstrap {
@@ -107,10 +116,45 @@ export class StorageService implements OnApplicationBootstrap {
     );
   }
 
+  async readPrefix(key: string, bytes: number, etag?: string): Promise<Uint8Array> {
+    const result = await this.client.send(
+      new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: `bytes=0-${bytes - 1}`, IfMatch: etag }),
+    );
+    return result.Body ? await result.Body.transformToByteArray() : new Uint8Array();
+  }
+
+  async copy(sourceKey: string, targetKey: string, etag: string | undefined): Promise<void> {
+    await this.client.send(
+      new CopyObjectCommand({
+        Bucket: this.bucket,
+        Key: targetKey,
+        CopySource: `${this.bucket}/${sourceKey}`,
+        CopySourceIfMatch: etag,
+      }),
+    );
+  }
+
+  async listOlderThan(prefix: string, before: Date): Promise<ListedObject[]> {
+    const result: ListedObject[] = [];
+    let token: string | undefined;
+    do {
+      const page = await this.client.send(
+        new ListObjectsV2Command({ Bucket: this.bucket, Prefix: prefix, ContinuationToken: token }),
+      );
+      for (const item of page.Contents ?? []) {
+        if (item.Key && item.LastModified && item.LastModified < before) {
+          result.push({ key: item.Key, lastModified: item.LastModified });
+        }
+      }
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token);
+    return result;
+  }
+
   async head(key: string): Promise<StoredObject | null> {
     try {
       const result = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }));
-      return { sizeBytes: result.ContentLength ?? 0, contentType: result.ContentType };
+      return { sizeBytes: result.ContentLength ?? 0, contentType: result.ContentType, etag: result.ETag };
     } catch (error) {
       if ((error as { name?: string }).name === 'NotFound') return null;
       throw error;

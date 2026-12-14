@@ -6,13 +6,14 @@ import {
 } from '../../constants/index.js';
 import { AttachmentStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { StorageService } from '../../infrastructure/storage/storage.service.js';
+import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
 import type { Block } from './content/block.types.js';
 import { docFromState, extractDocumentContent } from './content/ydoc-content.js';
 
 export interface CleanupResult {
   expiredUploads: number;
+  orphanUploads: number;
   removedAttachments: number;
   freedBytes: number;
 }
@@ -43,8 +44,9 @@ export class AttachmentsCleanupService {
 
   async run(now = Date.now()): Promise<CleanupResult> {
     const expiredUploads = await this.removeExpiredUploads(new Date(now - PENDING_UPLOAD_TTL_MS));
+    const orphanUploads = await this.removeOrphanUploads(new Date(now - PENDING_UPLOAD_TTL_MS));
     const { removed, freedBytes } = await this.removeUnreferenced(new Date(now - UNREFERENCED_ATTACHMENT_GRACE_MS));
-    const result = { expiredUploads, removedAttachments: removed, freedBytes };
+    const result = { expiredUploads, orphanUploads, removedAttachments: removed, freedBytes };
     this.logger.log({ event: 'storage.cleanup_finished', ...result });
     return result;
   }
@@ -66,6 +68,25 @@ export class AttachmentsCleanupService {
     return removed;
   }
 
+  private async removeOrphanUploads(modifiedBefore: Date): Promise<number> {
+    const objects = await this.storage.listOlderThan(UPLOADS_PREFIX, modifiedBefore);
+    let removed = 0;
+    for (let start = 0; start < objects.length; start += STORAGE_CLEANUP_PAGE_SIZE) {
+      const keys = objects.slice(start, start + STORAGE_CLEANUP_PAGE_SIZE).map((object) => object.key);
+      const pending = await this.prisma.attachment.findMany({
+        where: { storageKey: { in: keys }, status: AttachmentStatus.PENDING },
+        select: { storageKey: true },
+      });
+      const keep = new Set(pending.map((attachment) => attachment.storageKey));
+      for (const key of keys) {
+        if (keep.has(key)) continue;
+        await this.deleteObject(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   private async removeUnreferenced(uploadedBefore: Date): Promise<{ removed: number; freedBytes: number }> {
     let removed = 0;
     let freedBytes = 0;
@@ -82,8 +103,9 @@ export class AttachmentsCleanupService {
       cursor = page.at(-1)?.id;
 
       const snapshotRefs = new Map<string, Set<string>>();
+      const inContent = await this.referencedInContent([...new Set(page.map((attachment) => attachment.workspaceId))]);
       for (const attachment of page) {
-        if (await this.isReferenced(attachment, snapshotRefs)) continue;
+        if (inContent.has(attachment.id) || (await this.referencedInSnapshots(attachment, snapshotRefs))) continue;
         if (await this.removeAttachment(attachment)) {
           removed += 1;
           freedBytes += Number(attachment.sizeBytes);
@@ -94,14 +116,18 @@ export class AttachmentsCleanupService {
     return { removed, freedBytes };
   }
 
-  private async isReferenced(attachment: Candidate, snapshotRefs: Map<string, Set<string>>): Promise<boolean> {
-    const inContent = await this.prisma.$queryRaw<{ found: number }[]>`
-      SELECT 1 AS found FROM documents
-      WHERE workspace_id = ${attachment.workspaceId}::uuid
-        AND content_blocks::text LIKE ${`%${attachment.id}%`}
-      LIMIT 1`;
-    if (inContent.length > 0) return true;
+  private async referencedInContent(workspaceIds: string[]): Promise<Set<string>> {
+    const rows = await this.prisma.$queryRaw<{ id: string | null }[]>`
+      SELECT DISTINCT lower(block->>'attachmentId') AS id
+      FROM documents d
+      CROSS JOIN LATERAL jsonb_array_elements(
+        CASE WHEN jsonb_typeof(d.content_blocks) = 'array' THEN d.content_blocks ELSE '[]'::jsonb END
+      ) AS block
+      WHERE d.workspace_id = ANY(${workspaceIds}::uuid[]) AND block->>'type' = 'image'`;
+    return new Set(rows.flatMap((row) => (row.id ? [row.id] : [])));
+  }
 
+  private async referencedInSnapshots(attachment: Candidate, snapshotRefs: Map<string, Set<string>>): Promise<boolean> {
     let refs = snapshotRefs.get(attachment.documentId);
     if (!refs) {
       refs = await this.snapshotReferences(attachment.documentId);

@@ -5,7 +5,7 @@ import { sha256Hex } from '../../common/utils/crypto.util.js';
 import { LOGIN_LIMITS, REDIS_CLIENT } from '../../constants/index.js';
 
 const accountKey = (email: string): string => `throttle:login-failures:account:${sha256Hex(email)}`;
-const GLOBAL_KEY = 'throttle:login-failures:global';
+const ALERT_KEY = 'throttle:login-failures:global';
 
 const tooManyAttempts = (retryAfterSeconds: number) =>
   new AppException(HttpStatus.TOO_MANY_REQUESTS, ErrorCode.TooManyRequests, 'Too many failed sign-in attempts. Try again later.', {
@@ -19,25 +19,25 @@ export class LoginAttemptsService {
   constructor(@Inject(REDIS_CLIENT) private readonly redis: Redis) {}
 
   async assertAllowed(email: string): Promise<void> {
-    const [account, global] = await this.redis.mget(accountKey(email), GLOBAL_KEY);
+    const [account] = await this.redis.mget(accountKey(email));
     if (Number(account ?? 0) >= LOGIN_LIMITS.ACCOUNT_FAILURES) {
       this.logger.warn({ event: 'auth.login_locked', scope: 'account' });
       throw tooManyAttempts(await this.secondsLeft(accountKey(email)));
     }
-    if (Number(global ?? 0) >= LOGIN_LIMITS.GLOBAL_FAILURES) {
-      this.logger.warn({ event: 'auth.login_locked', scope: 'global' });
-      throw tooManyAttempts(await this.secondsLeft(GLOBAL_KEY));
-    }
   }
 
   async recordFailure(email: string): Promise<void> {
-    await this.redis
+    const results = await this.redis
       .multi()
       .incr(accountKey(email))
       .pexpire(accountKey(email), LOGIN_LIMITS.ACCOUNT_WINDOW_MS, 'NX')
-      .incr(GLOBAL_KEY)
-      .pexpire(GLOBAL_KEY, LOGIN_LIMITS.GLOBAL_WINDOW_MS, 'NX')
+      .incr(ALERT_KEY)
+      .pexpire(ALERT_KEY, LOGIN_LIMITS.ALERT_WINDOW_MS, 'NX')
       .exec();
+    const failures = Number(results?.[2]?.[1] ?? 0);
+    if (failures === LOGIN_LIMITS.ALERT_FAILURES) {
+      this.logger.warn({ event: 'auth.login_failure_spike', failures, windowMs: LOGIN_LIMITS.ALERT_WINDOW_MS });
+    }
   }
 
   async recordSuccess(email: string): Promise<void> {

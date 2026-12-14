@@ -3,7 +3,7 @@ import { ForbiddenAppException, NotFoundAppException } from '../../common/except
 import { PlanCode, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { toUserDto } from '../auth/dto/user.dto.js';
-import { StorageService } from '../../infrastructure/storage/storage.service.js';
+import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { WorkspaceAccessService } from './access/workspace-access.service.js';
@@ -87,10 +87,15 @@ export class WorkspacesService {
     await this.collabBus.publish({ type: 'documents-deleted', documentIds: documents.map((d) => d.id) });
     const published = documents.flatMap((d) => (d.publication ? [{ documentId: d.id, slug: d.publication.slug }] : []));
     await Promise.all(published.map((p) => this.notifier.enqueueRevalidation(p.documentId, p.slug, { immediate: true })));
-    const removedFiles = await this.storage.deletePrefix(`${workspaceId}/`).catch((error: unknown) => {
-      this.logger.error({ event: 'storage.workspace_cleanup_failed', workspaceId, error: String(error) });
-      return 0;
-    });
+    const removedFiles = await Promise.all([
+      this.storage.deletePrefix(`${workspaceId}/`),
+      this.storage.deletePrefix(`${UPLOADS_PREFIX}${workspaceId}/`),
+    ])
+      .then(([files, uploads]) => files + uploads)
+      .catch((error: unknown) => {
+        this.logger.error({ event: 'storage.workspace_cleanup_failed', workspaceId, error: String(error) });
+        return 0;
+      });
     this.logger.log({ event: 'workspace.deleted', workspaceId, userId, unpublished: published.length, removedFiles });
   }
 

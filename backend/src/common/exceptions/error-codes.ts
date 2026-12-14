@@ -8,6 +8,7 @@ export enum ErrorCode {
   NotFound = 'NOT_FOUND',
   Conflict = 'CONFLICT',
   PlanLimitExceeded = 'PLAN_LIMIT_EXCEEDED',
+  PlanDowngradeBlocked = 'PLAN_DOWNGRADE_BLOCKED',
   InvalidDocumentMove = 'INVALID_DOCUMENT_MOVE',
   InvitationInvalid = 'INVITATION_INVALID',
   ShareLinkInvalid = 'SHARE_LINK_INVALID',

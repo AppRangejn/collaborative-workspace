@@ -166,20 +166,24 @@ export class InvitationsService {
 
     if (!invitation.acceptedAt) {
       await this.prisma.$transaction(async (tx) => {
+        const now = new Date();
+        const { count } = await tx.workspaceInvitation.updateMany({
+          where: { id: invitation.id, acceptedAt: null, revokedAt: null, expiresAt: { gt: now } },
+          data: { acceptedAt: now },
+        });
         const already = await tx.workspaceMember.findUnique({
           where: { workspaceId_userId: { workspaceId: invitation.workspaceId, userId: user.id } },
         });
+        if (count === 0) {
+          if (already) return;
+          throw invalidInvitation();
+        }
         if (!already) {
           await this.planLimits.assertCanAddMember(tx, invitation.workspaceId, { countPending: false });
           await tx.workspaceMember.create({
             data: { workspaceId: invitation.workspaceId, userId: user.id, role: invitation.role },
           });
         }
-        const { count } = await tx.workspaceInvitation.updateMany({
-          where: { id: invitation.id, acceptedAt: null },
-          data: { acceptedAt: new Date() },
-        });
-        if (count === 0 && !already) throw invalidInvitation();
       });
       await this.collabBus.publish({ type: 'access-changed', workspaceId: invitation.workspaceId });
       this.logger.log({ event: 'workspace.invitation_accepted', workspaceId: invitation.workspaceId, userId: user.id });

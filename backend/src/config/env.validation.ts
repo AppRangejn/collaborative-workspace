@@ -11,6 +11,7 @@ import {
   Max,
   Min,
   MinLength,
+  ValidateIf,
   validateSync,
 } from 'class-validator';
 import { AppEnv } from './app-env.js';
@@ -121,6 +122,11 @@ export class EnvironmentVariables {
   @IsInt()
   @Min(60_000)
   COLLAB_SNAPSHOT_INTERVAL_MS: number;
+
+  @ValidateIf((o: EnvironmentVariables) => o.APP_ENV === AppEnv.Staging || o.APP_ENV === AppEnv.Production || Boolean(o.METRICS_TOKEN))
+  @IsString()
+  @MinLength(16)
+  METRICS_TOKEN?: string;
 }
 
 export function validateEnv(

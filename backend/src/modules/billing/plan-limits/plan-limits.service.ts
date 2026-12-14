@@ -1,5 +1,5 @@
-import { Injectable } from '@nestjs/common';
-import { NotFoundAppException, PlanLimitExceededException } from '../../../common/exceptions/index.js';
+import { HttpStatus, Injectable } from '@nestjs/common';
+import { AppException, ErrorCode, NotFoundAppException, PlanLimitExceededException } from '../../../common/exceptions/index.js';
 import { PLAN_LIMITS, PlanLimits } from '../../../constants/index.js';
 import { PlanCode, Prisma } from '../../../generated/prisma/client.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
@@ -57,6 +57,24 @@ export class PlanLimitsService {
     if (used + extraBytes > maxStorageBytes) {
       throw new PlanLimitExceededException('storage', plan, maxStorageBytes, used);
     }
+  }
+
+  async assertUsageFits(workspaceId: string, plan: PlanCode): Promise<void> {
+    const usage = await this.getUsage(workspaceId);
+    const limits = PLAN_LIMITS[plan];
+    const mb = (bytes: number) => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+    const exceeded = [
+      usage.members > limits.maxMembers && { resource: 'members', used: `${usage.members} members`, allowed: `${limits.maxMembers} members` },
+      usage.documents > limits.maxDocuments && { resource: 'documents', used: `${usage.documents} pages`, allowed: `${limits.maxDocuments} pages` },
+      usage.storageBytes > limits.maxStorageBytes && { resource: 'storage', used: mb(usage.storageBytes), allowed: mb(limits.maxStorageBytes) },
+    ].filter((item): item is { resource: string; used: string; allowed: string } => Boolean(item));
+    if (exceeded.length === 0) return;
+    throw new AppException(
+      HttpStatus.CONFLICT,
+      ErrorCode.PlanDowngradeBlocked,
+      `The workspace uses ${exceeded.map((e) => e.used).join(', ')}, but the ${plan} plan allows ${exceeded.map((e) => e.allowed).join(', ')}. Reduce usage before switching plans.`,
+      { plan, exceeded: exceeded.map((e) => e.resource) },
+    );
   }
 
   async getUsage(workspaceId: string): Promise<WorkspaceUsage> {

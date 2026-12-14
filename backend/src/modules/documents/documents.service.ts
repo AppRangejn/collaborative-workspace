@@ -256,16 +256,24 @@ export class DocumentsService {
     const ids = await this.prisma.$transaction(async (tx) => {
       await this.planLimits.lockPlan(tx, access.workspaceId);
       await this.lockTree(tx, access.workspaceId);
-      const document = await tx.document.findUniqueOrThrow({ where: { id: documentId }, select: { parentId: true } });
+      const document = await tx.document.findUniqueOrThrow({
+        where: { id: documentId },
+        select: { parentId: true, deletedAt: true },
+      });
+      if (!document.deletedAt) return [];
       const parentActive = document.parentId
         ? await tx.document.count({ where: { id: document.parentId, deletedAt: null } })
         : 1;
       const subtree = await this.subtreeIds(tx, documentId);
-      const restoring = await tx.document.count({ where: { id: { in: subtree }, deletedAt: { not: null } } });
-      await this.planLimits.assertCanCreateDocument(tx, access.workspaceId, restoring);
-      await tx.document.updateMany({ where: { id: { in: subtree } }, data: { deletedAt: null } });
+      const batch = await tx.document.findMany({
+        where: { id: { in: subtree }, deletedAt: document.deletedAt },
+        select: { id: true },
+      });
+      const restoring = batch.map((d) => d.id);
+      await this.planLimits.assertCanCreateDocument(tx, access.workspaceId, restoring.length);
+      await tx.document.updateMany({ where: { id: { in: restoring } }, data: { deletedAt: null } });
       if (!parentActive) await tx.document.update({ where: { id: documentId }, data: { parentId: null } });
-      return subtree;
+      return restoring;
     });
 
     const publications = await this.prisma.documentPublication.findMany({

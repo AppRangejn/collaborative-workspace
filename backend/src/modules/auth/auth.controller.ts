@@ -6,7 +6,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import { Public } from '../../common/decorators/public.decorator.js';
 import type { AuthUser } from '../../common/types/auth-user.js';
 import { THROTTLE } from '../../constants/index.js';
-import { trackByRefreshToken, trackGlobally } from '../../infrastructure/throttler/throttle-trackers.js';
+import { trackByRefreshToken, trackByUser } from '../../infrastructure/throttler/throttle-trackers.js';
 import { AuthService } from './auth.service.js';
 import { AuthTokensDto } from './dto/auth-tokens.dto.js';
 import { LoginDto } from './dto/login.dto.js';
@@ -26,7 +26,7 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @Public()
-  @Throttle({ default: { ...THROTTLE.REGISTER, getTracker: trackGlobally } })
+  @Throttle({ default: { ...THROTTLE.REGISTER, getTracker: trackByUser } })
   @Post('register')
   @ApiOkResponse({ type: AuthTokensDto })
   register(@Body() dto: RegisterDto, @Req() req: Request): Promise<AuthTokensDto> {

@@ -3,9 +3,12 @@ import { AppException, ErrorCode, NotFoundAppException } from '../../common/exce
 import { PENDING_UPLOAD_TTL_MS, PRESIGNED_URL_TTL_SECONDS } from '../../constants/index.js';
 import { AttachmentStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { StorageService } from '../../infrastructure/storage/storage.service.js';
+import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
 import { DocumentAccessService } from './access/document-access.service.js';
+import { referencedAttachmentIds } from './attachments-cleanup.service.js';
+import { IMAGE_SIGNATURE_BYTES, matchesImageSignature } from './content/image-signature.js';
+import { sanitizeBlocks } from './content/sanitize.js';
 import { AttachmentDto, AttachmentUploadDto, AttachmentUrlDto, CreateAttachmentDto } from './dto/attachment.dto.js';
 
 interface AttachmentRow {
@@ -27,6 +30,16 @@ const toDto = (a: AttachmentRow): AttachmentDto => ({
 });
 
 const invalid = (message: string) => new AppException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.AttachmentInvalid, message);
+
+export const uploadKey = (workspaceId: string, attachmentId: string): string => `${UPLOADS_PREFIX}${workspaceId}/${attachmentId}`;
+export const attachmentKey = (workspaceId: string, documentId: string, attachmentId: string): string =>
+  `${workspaceId}/${documentId}/${attachmentId}`;
+
+const isPreconditionFailure = (error: unknown): boolean => {
+  const name = (error as { name?: string; $metadata?: { httpStatusCode?: number } }).name;
+  const status = (error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode;
+  return name === 'PreconditionFailed' || status === 412;
+};
 
 @Injectable()
 export class AttachmentsService {
@@ -70,7 +83,7 @@ export class AttachmentsService {
       });
       return tx.attachment.update({
         where: { id: created.id },
-        data: { storageKey: `${access.workspaceId}/${documentId}/${created.id}` },
+        data: { storageKey: uploadKey(access.workspaceId, created.id) },
       });
     });
 
@@ -89,27 +102,56 @@ export class AttachmentsService {
     if (attachment.status === AttachmentStatus.UPLOADED) return toDto(attachment);
 
     const stored = await this.storage.head(attachment.storageKey);
-    if (!stored) throw invalid('The file has not been uploaded yet');
+    if (!stored) return this.alreadyCompleted(attachmentId, () => invalid('The file has not been uploaded yet'));
     if (stored.sizeBytes !== Number(attachment.sizeBytes) || stored.contentType !== attachment.mimeType) {
       throw invalid('Uploaded file does not match the declared size or type');
     }
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      await this.planLimits.assertCanStore(tx, access.workspaceId, stored.sizeBytes);
-      const { count } = await tx.attachment.updateMany({
-        where: { id: attachmentId, status: AttachmentStatus.PENDING },
-        data: { status: AttachmentStatus.UPLOADED, uploadedAt: new Date() },
-      });
-      if (count === 1) {
-        await tx.workspace.update({
-          where: { id: access.workspaceId },
-          data: { storageUsedBytes: { increment: BigInt(stored.sizeBytes) } },
-        });
+    const finalKey = attachmentKey(access.workspaceId, attachment.documentId, attachment.id);
+    try {
+      const prefix = await this.storage.readPrefix(attachment.storageKey, IMAGE_SIGNATURE_BYTES, stored.etag);
+      if (!matchesImageSignature(attachment.mimeType, prefix)) {
+        this.logger.warn({ event: 'attachment.signature_mismatch', attachmentId, mimeType: attachment.mimeType });
+        throw invalid('Uploaded file content is not a valid image of the declared type');
       }
-      return tx.attachment.findUniqueOrThrow({ where: { id: attachmentId } });
-    });
+      if (attachment.storageKey !== finalKey) await this.storage.copy(attachment.storageKey, finalKey, stored.etag);
+    } catch (error) {
+      if (isPreconditionFailure(error)) throw invalid('The file changed while it was being checked. Upload it again.');
+      throw error;
+    }
+
+    let updated;
+    try {
+      updated = await this.prisma.$transaction(async (tx) => {
+        await this.planLimits.assertCanStore(tx, access.workspaceId, stored.sizeBytes);
+        const { count } = await tx.attachment.updateMany({
+          where: { id: attachmentId, status: AttachmentStatus.PENDING },
+          data: { status: AttachmentStatus.UPLOADED, uploadedAt: new Date(), storageKey: finalKey },
+        });
+        if (count === 1) {
+          await tx.workspace.update({
+            where: { id: access.workspaceId },
+            data: { storageUsedBytes: { increment: BigInt(stored.sizeBytes) } },
+          });
+        }
+        return tx.attachment.findUniqueOrThrow({ where: { id: attachmentId } });
+      });
+    } catch (error) {
+      const current = await this.prisma.attachment.findUnique({ where: { id: attachmentId }, select: { status: true } });
+      if (current?.status !== AttachmentStatus.UPLOADED && attachment.storageKey !== finalKey) {
+        await this.storage.deleteObject(finalKey).catch(() => undefined);
+      }
+      throw error;
+    }
+    if (attachment.storageKey !== finalKey) await this.storage.deleteObject(attachment.storageKey).catch(() => undefined);
     this.logger.log({ event: 'attachment.uploaded', attachmentId, documentId: attachment.documentId, bytes: stored.sizeBytes });
     return toDto(updated);
+  }
+
+  private async alreadyCompleted(attachmentId: string, otherwise: () => AppException): Promise<AttachmentDto> {
+    const current = await this.prisma.attachment.findUnique({ where: { id: attachmentId } });
+    if (current?.status === AttachmentStatus.UPLOADED) return toDto(current);
+    throw otherwise();
   }
 
   async downloadUrl(userId: string, attachmentId: string, shareToken?: string): Promise<AttachmentUrlDto> {
@@ -126,8 +168,11 @@ export class AttachmentsService {
         status: AttachmentStatus.UPLOADED,
         document: { deletedAt: null, publication: { slug } },
       },
+      include: { document: { select: { contentBlocks: true } } },
     });
-    if (!attachment) throw new NotFoundAppException('Attachment');
+    if (!attachment || !referencedAttachmentIds(sanitizeBlocks(attachment.document.contentBlocks)).has(attachment.id)) {
+      throw new NotFoundAppException('Attachment');
+    }
     return (await this.signed(attachment.storageKey, attachment.fileName)).url;
   }
 

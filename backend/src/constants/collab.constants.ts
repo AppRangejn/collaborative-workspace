@@ -10,6 +10,7 @@ export const collabLiveKey = (documentId: string): string => `collab:live:${docu
 export const COLLAB_LIVE_TTL_SECONDS = 24 * 60 * 60;
 export const COLLAB_FLUSH_TIMEOUT_MS = 3_000;
 export const COLLAB_PERSIST_MAX_WAIT_MS = 10_000;
+export const COLLAB_REMOTE_CONFIRM_MS = 20_000;
 export const COLLAB_SESSION_IDLE_MS = 30_000;
 export const COLLAB_AUTO_SNAPSHOTS_KEPT = 50;
 

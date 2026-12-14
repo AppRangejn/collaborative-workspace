@@ -32,7 +32,7 @@ export class PublicationService {
 
   async publish(userId: string, documentId: string): Promise<PublicationInfoDto> {
     const access = await this.access.require({ userId, documentId }, 'manage');
-    const flushed = await this.collabBus.requestFlush(documentId);
+    const flushOutcome = await this.collabBus.requestFlush(documentId);
 
     const document = await this.prisma.document.findUniqueOrThrow({
       where: { id: documentId },
@@ -49,7 +49,7 @@ export class PublicationService {
       documentId,
       slug: publication.slug,
       userId,
-      flushedLiveSession: flushed,
+      flushOutcome,
       alreadyPublished: document.publication !== null,
     });
     return this.toInfo(publication);

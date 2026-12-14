@@ -63,6 +63,7 @@ export class BillingService {
     await this.access.requireRole(userId, workspaceId, WorkspaceRole.ADMIN);
     const subscription = await this.prisma.subscription.findUniqueOrThrow({ where: { workspaceId } });
     if (subscription.plan === dto.plan) throw invalidSession(`The workspace is already on the ${dto.plan} plan`);
+    await this.planLimits.assertUsageFits(workspaceId, dto.plan);
 
     const price = PLAN_PRICES[dto.plan];
     const session = await this.prisma.checkoutSession.create({
@@ -108,6 +109,7 @@ export class BillingService {
     await this.access.requireRole(userId, workspaceId, WorkspaceRole.ADMIN);
     const subscription = await this.prisma.subscription.findUniqueOrThrow({ where: { workspaceId } });
     if (subscription.plan === PlanCode.FREE) throw invalidSession('The workspace is already on the FREE plan');
+    await this.planLimits.assertUsageFits(workspaceId, PlanCode.FREE);
     this.logger.log({ event: 'billing.cancel_requested', workspaceId, plan: subscription.plan, userId });
     return this.provider.cancelSubscription({
       workspaceId,

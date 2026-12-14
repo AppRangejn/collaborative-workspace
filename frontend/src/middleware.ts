@@ -43,7 +43,8 @@ function loginRedirect(request: NextRequest): NextResponse {
 export async function middleware(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
   const correlationId = request.headers.get(CORRELATION_HEADER) ?? crypto.randomUUID();
-  const secret = process.env.JWT_ACCESS_SECRET ?? '';
+  const secret = process.env.JWT_ACCESS_SECRET;
+  if (!secret) throw new Error('JWT_ACCESS_SECRET is not configured for the edge middleware');
   const now = Math.floor(Date.now() / 1000);
 
   const accessToken = request.cookies.get(ACCESS_COOKIE)?.value;

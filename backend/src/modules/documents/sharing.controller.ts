@@ -35,8 +35,10 @@ export class SharingController {
     return this.sharingService.listShares(user.id, documentId);
   }
 
+  @Throttle({ default: { ...THROTTLE.SHARE_BY_EMAIL, getTracker: trackByUser } })
   @Put('documents/:documentId/shares')
   @ApiOkResponse({ type: ShareDto })
+  @ApiTooManyRequestsResponse({ description: 'Too many share requests' })
   share(
     @CurrentUser() user: AuthUser,
     @Param('documentId', uuid) documentId: string,

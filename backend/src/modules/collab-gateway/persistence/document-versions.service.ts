@@ -150,6 +150,7 @@ export class DocumentVersionsService {
         documentId,
         update: Buffer.from(update).toString('base64'),
         origin: this.bus.instanceId,
+        stored: true,
       });
       await this.notifier.contentChanged(documentId, change.workspaceId, { treeChanged: change.titleChanged });
       this.logger.log({ event: 'collab.version_restored', documentId, snapshotId, backupSnapshotId: backup.id, userId });
