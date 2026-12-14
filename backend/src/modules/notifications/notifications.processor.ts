@@ -1,14 +1,14 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
-import { JOBS, QUEUES } from '../../constants/index.js';
+import { JOBS, QUEUES, QUEUE_WORKER_OPTIONS } from '../../constants/index.js';
 import { NotificationType, Prisma } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import type { CommentReplyJob, DocumentSharedJob, MentionJob, WorkspaceInvitationJob } from './jobs/notification-jobs.js';
 import { MockMailerService } from './mock-mailer.service.js';
 
-@Processor(QUEUES.NOTIFICATIONS)
+@Processor(QUEUES.NOTIFICATIONS, QUEUE_WORKER_OPTIONS)
 export class NotificationsProcessor extends WorkerHost {
   private readonly logger = new Logger(NotificationsProcessor.name);
 

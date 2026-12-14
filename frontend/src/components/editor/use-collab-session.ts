@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { WebsocketProvider } from 'y-websocket';
 import * as Y from 'yjs';
 import { closeReasonFromCode, type CollabStatus } from './collab-status';
+import { jitterReconnects, RECONNECT_MAX_MS } from './jittered-reconnect';
 
 const TOKEN_REFRESH_MS = 4 * 60 * 1000;
 
@@ -35,7 +36,7 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
     const doc = new Y.Doc();
     const params: Record<string, string> = { token: initialToken };
     if (shareToken) params.share = shareToken;
-    const provider = new WebsocketProvider(collabUrl, documentId, doc, { params, connect: false, maxBackoffTime: 5000 });
+    const provider = new WebsocketProvider(collabUrl, documentId, doc, { params, connect: false, maxBackoffTime: RECONNECT_MAX_MS });
     return { doc, provider };
   }, [collabUrl, documentId, initialToken, shareToken]);
 
@@ -45,6 +46,7 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
   useEffect(() => {
     const { doc, provider } = session;
     let online = typeof navigator === 'undefined' ? true : navigator.onLine;
+    const reconnects = jitterReconnects(provider);
 
     const update = (patch: Partial<CollabStatus>) => setStatus((previous) => ({ ...previous, ...patch }));
     const computeState = () => {
@@ -78,6 +80,7 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
     const onOnline = () => {
       online = true;
       void refreshToken().then(() => {
+        if (reconnects.reconnectNow()) return;
         if (provider.shouldConnect && !provider.wsconnected) provider.connect();
       });
       update({ state: computeState() });
@@ -99,6 +102,7 @@ export function useCollabSession({ collabUrl, documentId, initialToken, shareTok
 
     return () => {
       window.clearInterval(tokenTimer);
+      reconnects.dispose();
       window.removeEventListener('online', onOnline);
       window.removeEventListener('offline', onOffline);
       doc.off('update', onLocalUpdate);

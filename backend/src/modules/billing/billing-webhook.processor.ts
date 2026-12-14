@@ -1,9 +1,9 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Job } from 'bullmq';
-import { QUEUES } from '../../constants/index.js';
+import { QUEUES, QUEUE_WORKER_OPTIONS } from '../../constants/index.js';
 import { BillingEventsService, ProcessBillingEventJob, ProcessOutcome } from './billing-events.service.js';
 
-@Processor(QUEUES.BILLING_WEBHOOK)
+@Processor(QUEUES.BILLING_WEBHOOK, QUEUE_WORKER_OPTIONS)
 export class BillingWebhookProcessor extends WorkerHost {
   constructor(private readonly events: BillingEventsService) {
     super();

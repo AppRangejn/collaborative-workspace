@@ -4,10 +4,10 @@ import { Redis } from 'ioredis';
 import { frontendConfig } from '../../config/index.js';
 import { NotFoundAppException } from '../../common/exceptions/index.js';
 import { uniqueSlug } from '../../common/utils/slug.util.js';
-import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT } from '../../constants/index.js';
+import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CACHE } from '../../constants/index.js';
 import { Prisma, type DocumentPublication } from '../../generated/prisma/client.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { readVersionedCache } from '../../infrastructure/redis/redis-commands.js';
+import { readThroughVersionedCache } from '../../infrastructure/redis/versioned-cache.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { DocumentAccessService } from './access/document-access.service.js';
@@ -27,7 +27,7 @@ export class PublicationService {
     private readonly access: DocumentAccessService,
     private readonly collabBus: CollabBusService,
     private readonly notifier: ContentChangeNotifier,
-    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(REDIS_CACHE) private readonly redis: Redis,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
   ) {}
 
@@ -84,14 +84,18 @@ export class PublicationService {
   }
 
   async publicPage(slug: string): Promise<PublicPageDto> {
-    const { version, value: cached } = await readVersionedCache(
+    return readThroughVersionedCache(
       this.redis,
-      CACHE_KEYS.publicPageVersion(slug),
-      CACHE_KEYS.publicPagePrefix(slug),
+      {
+        versionKey: CACHE_KEYS.publicPageVersion(slug),
+        prefix: CACHE_KEYS.publicPagePrefix(slug),
+        ttlSeconds: CACHE_TTL_SECONDS.PUBLIC_PAGE,
+      },
+      () => this.loadPublicPage(slug),
     );
-    if (cached) return JSON.parse(cached) as PublicPageDto;
-    const key = CACHE_KEYS.publicPage(slug, version);
+  }
 
+  private async loadPublicPage(slug: string): Promise<PublicPageDto> {
     const publication = await this.prisma.documentPublication.findUnique({
       where: { slug },
       include: {
@@ -100,7 +104,7 @@ export class PublicationService {
     });
     if (!publication || publication.document.deletedAt) throw new NotFoundAppException('Page');
 
-    const page: PublicPageDto = {
+    return {
       slug,
       title: publication.document.title || 'Untitled',
       description: summarize(publication.document.contentText),
@@ -109,8 +113,6 @@ export class PublicationService {
       publishedAt: publication.publishedAt.toISOString(),
       updatedAt: publication.document.updatedAt.toISOString(),
     };
-    await this.redis.set(key, JSON.stringify(page), 'EX', CACHE_TTL_SECONDS.PUBLIC_PAGE);
-    return page;
   }
 
   toInfo(publication: { slug: string; publishedAt: Date }): PublicationInfoDto {

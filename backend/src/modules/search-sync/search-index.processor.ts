@@ -1,13 +1,13 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger } from '@nestjs/common';
 import { Job } from 'bullmq';
-import { QUEUES } from '../../constants/index.js';
+import { QUEUES, QUEUE_WORKER_OPTIONS } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import type { IndexDocumentJob } from '../collab-gateway/persistence/content-change.notifier.js';
 
 const MAX_INDEXED_CHARS = 500_000;
 
-@Processor(QUEUES.SEARCH_INDEX, { concurrency: 4 })
+@Processor(QUEUES.SEARCH_INDEX, { ...QUEUE_WORKER_OPTIONS, concurrency: 4 })
 export class SearchIndexProcessor extends WorkerHost {
   private readonly logger = new Logger(SearchIndexProcessor.name);
 

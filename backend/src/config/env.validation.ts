@@ -64,6 +64,14 @@ export class EnvironmentVariables {
   @IsUrl({ protocols: ['redis', 'rediss'], require_tld: false })
   REDIS_URL: string;
 
+  @IsOptional()
+  @IsUrl({ protocols: ['redis', 'rediss'], require_tld: false })
+  REDIS_CACHE_URL?: string;
+
+  @IsOptional()
+  @IsBooleanString()
+  QUEUE_WORKERS_ENABLED?: string;
+
   @IsString()
   @MinLength(32)
   JWT_ACCESS_SECRET: string;

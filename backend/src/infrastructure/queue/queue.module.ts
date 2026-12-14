@@ -1,10 +1,13 @@
 import { BullModule } from '@nestjs/bullmq';
 import { Module } from '@nestjs/common';
+import { DiscoveryModule } from '@nestjs/core';
 import type { ConfigType } from '@nestjs/config';
 import { redisConfig } from '../../config/index.js';
+import { QueueWorkersRunner } from './queue-workers.runner.js';
 
 @Module({
   imports: [
+    DiscoveryModule,
     BullModule.forRootAsync({
       inject: [redisConfig.KEY],
       useFactory: (config: ConfigType<typeof redisConfig>) => {
@@ -29,5 +32,6 @@ import { redisConfig } from '../../config/index.js';
       },
     }),
   ],
+  providers: [QueueWorkersRunner],
 })
 export class QueueModule {}

@@ -10,7 +10,7 @@ import {
   PAGE_REVALIDATION_DEBOUNCE_MS,
   PAGE_REVALIDATION_FOLLOW_UP_MS,
   QUEUES,
-  REDIS_CLIENT,
+  REDIS_CACHE,
   SEARCH_INDEX_DEBOUNCE_MS,
 } from '../../../constants/index.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
@@ -31,7 +31,7 @@ export class ContentChangeNotifier {
   constructor(
     private readonly prisma: PrismaService,
     private readonly cls: ClsService,
-    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(REDIS_CACHE) private readonly redis: Redis,
     @InjectQueue(QUEUES.SEARCH_INDEX) private readonly searchQueue: Queue<IndexDocumentJob>,
     @InjectQueue(QUEUES.PAGE_REVALIDATION) private readonly revalidationQueue: Queue<RevalidatePageJob>,
   ) {}

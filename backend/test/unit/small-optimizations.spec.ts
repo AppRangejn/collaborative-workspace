@@ -5,6 +5,7 @@ import type { ClsService } from 'nestjs-cls';
 import { describe, expect, it, vi } from 'vitest';
 import * as awarenessProtocol from 'y-protocols/awareness';
 import * as Y from 'yjs';
+import { CACHE_TTL_SECONDS } from '../../src/constants/index.js';
 import {
   DocumentAccessLevel,
   WorkspaceRole,
@@ -121,6 +122,7 @@ describe('versioned cache reads take one Redis round trip', () => {
     throttleIncrement: vi.fn(),
     get: vi.fn(),
     set: vi.fn(async () => 'OK'),
+    del: vi.fn(async () => 1),
   });
 
   it('the document tree is served from cache with a single command', async () => {
@@ -178,8 +180,11 @@ describe('versioned cache reads take one Redis round trip', () => {
       'cache:public-page:notes-abc:',
     );
     expect(redis.get).not.toHaveBeenCalled();
-    expect((redis.set.mock.calls as unknown as string[][])[0]![0]).toBe(
+    expect(redis.set).toHaveBeenCalledWith(
       'cache:public-page:notes-abc:7',
+      expect.any(String),
+      'EX',
+      CACHE_TTL_SECONDS.PUBLIC_PAGE,
     );
   });
 });
@@ -274,6 +279,7 @@ describe('presence is not echoed back to its sender', () => {
         connections: metric(),
         updatesApplied: metric(),
         updatesRejected: metric(),
+        updatesPublished: metric(),
         flushes: metric(),
         flushDuration: metric(),
       } as never,

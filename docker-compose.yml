@@ -9,9 +9,10 @@ x-backend-env: &backend-env
   CORS_ORIGINS: ${CORS_ORIGINS:?}
   SWAGGER_ENABLED: ${SWAGGER_ENABLED:?}
   TRUST_PROXY: ${TRUST_PROXY:?}
-  DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}?schema=public
+  DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@pgbouncer:5432/${POSTGRES_DB:?}?schema=public
   DATABASE_POOL_SIZE: ${DATABASE_POOL_SIZE:-10}
   REDIS_URL: redis://redis:6379
+  REDIS_CACHE_URL: redis://redis-cache:6379
   JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?}
   JWT_ACCESS_TTL_SECONDS: ${JWT_ACCESS_TTL_SECONDS:?}
   JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?}
@@ -57,6 +58,33 @@ services:
       timeout: 5s
       retries: 10
 
+  redis-cache:
+    image: redis:7-alpine
+    command: ['redis-server', '--save', '', '--appendonly', 'no', '--maxmemory', '${REDIS_CACHE_MAXMEMORY:-256mb}', '--maxmemory-policy', 'volatile-lru']
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.24.1-p1
+    environment:
+      DB_HOST: postgres
+      DB_PORT: '5432'
+      DB_USER: ${POSTGRES_USER:?}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:?}
+      DB_NAME: ${POSTGRES_DB:?}
+      LISTEN_PORT: '5432'
+      AUTH_TYPE: scram-sha-256
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: '500'
+      DEFAULT_POOL_SIZE: ${PGBOUNCER_POOL_SIZE:-20}
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: unless-stopped
+
   minio:
     build:
       context: ./infra/minio
@@ -75,7 +103,9 @@ services:
       dockerfile: Dockerfile
       target: deps
     command: ['npx', 'prisma', 'migrate', 'deploy']
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      DATABASE_URL: postgresql://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}?schema=public
     depends_on:
       postgres: { condition: service_healthy }
     restart: 'no'
@@ -84,13 +114,27 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
-    environment: *backend-env
+    environment:
+      <<: *backend-env
+      QUEUE_WORKERS_ENABLED: 'false'
     ports: ['${API_HOST_PORT:?}:${API_PORT:?}']
-    depends_on:
-      postgres: { condition: service_healthy }
+    depends_on: &app-depends-on
+      pgbouncer: { condition: service_started }
       redis: { condition: service_healthy }
+      redis-cache: { condition: service_healthy }
       minio: { condition: service_started }
       migrate: { condition: service_completed_successfully }
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ['node', 'dist/worker.main.js']
+    environment:
+      <<: *backend-env
+      QUEUE_WORKERS_ENABLED: 'true'
+    depends_on: *app-depends-on
     restart: unless-stopped
 
   collab:
@@ -100,8 +144,9 @@ services:
     environment: *backend-env
     ports: ['${COLLAB_HOST_PORT:?}:${COLLAB_PORT:?}']
     depends_on:
-      postgres: { condition: service_healthy }
+      pgbouncer: { condition: service_started }
       redis: { condition: service_healthy }
+      redis-cache: { condition: service_healthy }
       migrate: { condition: service_completed_successfully }
     restart: unless-stopped
 

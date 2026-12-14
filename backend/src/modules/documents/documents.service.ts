@@ -4,11 +4,11 @@ import { Redis } from 'ioredis';
 import * as Y from 'yjs';
 import { frontendConfig } from '../../config/index.js';
 import { AppException, ErrorCode, NotFoundAppException } from '../../common/exceptions/index.js';
-import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CLIENT, YDOC_FIELDS } from '../../constants/index.js';
+import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CACHE, YDOC_FIELDS } from '../../constants/index.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
-import { readVersionedCache } from '../../infrastructure/redis/redis-commands.js';
+import { readThroughVersionedCache } from '../../infrastructure/redis/versioned-cache.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
@@ -62,20 +62,24 @@ export class DocumentsService {
     private readonly planLimits: PlanLimitsService,
     private readonly notifier: ContentChangeNotifier,
     private readonly collabBus: CollabBusService,
-    @Inject(REDIS_CLIENT) private readonly redis: Redis,
+    @Inject(REDIS_CACHE) private readonly redis: Redis,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
   ) {}
 
   async tree(userId: string, workspaceId: string): Promise<TreeNodeDto[]> {
     await this.workspaceAccess.requireMember(userId, workspaceId);
-    const { version, value: cached } = await readVersionedCache(
+    return readThroughVersionedCache(
       this.redis,
-      CACHE_KEYS.treeVersion(workspaceId),
-      CACHE_KEYS.treePrefix(workspaceId),
+      {
+        versionKey: CACHE_KEYS.treeVersion(workspaceId),
+        prefix: CACHE_KEYS.treePrefix(workspaceId),
+        ttlSeconds: CACHE_TTL_SECONDS.DOCUMENT_TREE,
+      },
+      () => this.loadTree(workspaceId),
     );
-    if (cached) return JSON.parse(cached) as TreeNodeDto[];
-    const key = CACHE_KEYS.tree(workspaceId, version);
+  }
 
+  private async loadTree(workspaceId: string): Promise<TreeNodeDto[]> {
     const documents = await this.prisma.document.findMany({
       where: { workspaceId, deletedAt: null },
       orderBy: [{ parentId: 'asc' }, { position: 'asc' }],
@@ -89,7 +93,7 @@ export class DocumentsService {
         publication: { select: { slug: true } },
       },
     });
-    const nodes: TreeNodeDto[] = documents.map((d) => ({
+    return documents.map((d) => ({
       id: d.id,
       parentId: d.parentId,
       title: d.title,
@@ -98,8 +102,6 @@ export class DocumentsService {
       isPublished: d.publication !== null,
       updatedAt: d.updatedAt.toISOString(),
     }));
-    await this.redis.set(key, JSON.stringify(nodes), 'EX', CACHE_TTL_SECONDS.DOCUMENT_TREE);
-    return nodes;
   }
 
   async sharedWithMe(userId: string): Promise<SharedDocumentDto[]> {

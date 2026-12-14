@@ -8,6 +8,8 @@ export class CollabMetrics {
   readonly connections: Gauge;
   readonly updatesApplied: Counter;
   readonly updatesRejected: Counter;
+  readonly updatesPublished: Counter;
+  readonly handshakesThrottled: Counter;
   readonly flushes: Counter<'result'>;
   readonly flushDuration: Histogram;
 
@@ -19,6 +21,16 @@ export class CollabMetrics {
     this.updatesRejected = new Counter({
       name: 'collab_updates_rejected_total',
       help: 'CRDT updates dropped because the connection is read-only',
+      registers,
+    });
+    this.updatesPublished = new Counter({
+      name: 'collab_updates_published_total',
+      help: 'Merged CRDT updates published to other gateway instances',
+      registers,
+    });
+    this.handshakesThrottled = new Counter({
+      name: 'collab_handshakes_throttled_total',
+      help: 'WebSocket handshakes rejected with 503 because of the per-instance rate limit',
       registers,
     });
     this.flushes = new Counter({

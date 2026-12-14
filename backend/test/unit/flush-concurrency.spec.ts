@@ -122,6 +122,7 @@ describe('collab room flushes share a bounded number of database writes', () => 
         connections: metric(),
         updatesApplied: metric(),
         updatesRejected: metric(),
+        updatesPublished: metric(),
         flushes: metric(),
         flushDuration: metric(),
       } as never,

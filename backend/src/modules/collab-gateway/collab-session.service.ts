@@ -9,7 +9,13 @@ import * as Y from 'yjs';
 import { collabConfig } from '../../config/index.js';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter.js';
 import { sha256Hex } from '../../common/utils/crypto.util.js';
-import { COLLAB_PERSIST_MAX_WAIT_MS, COLLAB_REMOTE_CONFIRM_MS, COLLAB_SESSION_IDLE_MS, WS_CLOSE } from '../../constants/index.js';
+import {
+  COLLAB_PERSIST_MAX_WAIT_MS,
+  COLLAB_PUBLISH_BATCH_MS,
+  COLLAB_REMOTE_CONFIRM_MS,
+  COLLAB_SESSION_IDLE_MS,
+  WS_CLOSE,
+} from '../../constants/index.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import { sanitizeAwarenessUpdate } from './awareness-guard.js';
@@ -50,6 +56,8 @@ interface Session {
   connections: Map<WebSocket, CollabConnection>;
   awarenessOwners: Map<number, CollabConnection>;
   pending: Uint8Array[];
+  outgoing: Uint8Array[];
+  publishTimer: NodeJS.Timeout | null;
   remotePending: Map<string, { update: Uint8Array; receivedAt: number }>;
   remoteTimer: NodeJS.Timeout | null;
   pendingEditorId: string | null;
@@ -184,6 +192,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       connections: new Map(),
       awarenessOwners: new Map(),
       pending: [],
+      outgoing: [],
+      publishTimer: null,
       remotePending: new Map(),
       remoteTimer: null,
       pendingEditorId: null,
@@ -275,11 +285,23 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     if (origin === REMOTE_ORIGIN) return;
 
     const editor = origin && typeof origin === 'object' && 'userId' in origin ? (origin as CollabConnection).userId : null;
-    session.pending.push(update);
+    session.outgoing.push(update);
     session.pendingEditorId = editor ?? session.pendingEditorId;
     session.firstPendingAt ??= Date.now();
+    session.publishTimer ??= setTimeout(() => this.publishOutgoing(session), COLLAB_PUBLISH_BATCH_MS);
     this.scheduleFlush(session);
+  }
 
+  private publishOutgoing(session: Session): void {
+    if (session.publishTimer) {
+      clearTimeout(session.publishTimer);
+      session.publishTimer = null;
+    }
+    if (session.outgoing.length === 0) return;
+    const update = session.outgoing.length === 1 ? session.outgoing[0]! : Y.mergeUpdates(session.outgoing);
+    session.outgoing = [];
+    session.pending.push(update);
+    this.metrics.updatesPublished.inc();
     void this.bus
       .publish({
         type: 'document-update',
@@ -334,6 +356,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       clearTimeout(session.flushTimer);
       session.flushTimer = null;
     }
+    this.publishOutgoing(session);
     const unconfirmed = this.unconfirmedRemote(session, includeAllRemote);
     if (session.pending.length === 0 && unconfirmed.length === 0) {
       this.scheduleRemoteCheck(session);
@@ -471,6 +494,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       if (attempt < CLOSE_FLUSH_ATTEMPTS) await new Promise((resolve) => setTimeout(resolve, this.config.persistDebounceMs));
     }
     if (session.flushTimer) clearTimeout(session.flushTimer);
+    if (session.publishTimer) clearTimeout(session.publishTimer);
     if (session.pending.length > 0 || session.remotePending.size > 0) {
       this.logger.error({
         event: 'collab.unsaved_updates_on_close',
@@ -519,7 +543,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     if (!session || session.closed) return;
     const missing = Y.encodeStateAsUpdate(session.doc, Buffer.from(event.stateVector, 'base64'));
     if (missing.length <= 2) return;
-    const stored = !session.saving && session.pending.length === 0 && session.remotePending.size === 0;
+    const stored =
+      !session.saving && session.pending.length === 0 && session.outgoing.length === 0 && session.remotePending.size === 0;
     await this.bus.publish({
       type: 'document-update',
       documentId: event.documentId,

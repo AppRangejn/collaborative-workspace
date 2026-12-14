@@ -5,11 +5,13 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { appConfig } from '../../config/index.js';
-import { COLLAB_WS_PATH } from '../../constants/index.js';
+import { TokenBucket } from '../../common/utils/token-bucket.js';
+import { COLLAB_HANDSHAKE_BURST, COLLAB_HANDSHAKES_PER_SECOND, COLLAB_WS_PATH } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { AccessTokenService } from '../auth/tokens/access-token.service.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
 import { CollabSessionService } from './collab-session.service.js';
+import { CollabMetrics } from './collab.metrics.js';
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HEARTBEAT_MS = 30_000;
@@ -21,8 +23,8 @@ interface UpgradeTarget {
   shareToken: string | undefined;
 }
 
-function rejectUpgrade(socket: Duplex, status: number, message: string): void {
-  socket.write(`HTTP/1.1 ${status} ${message}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+function rejectUpgrade(socket: Duplex, status: number, message: string, headers = ''): void {
+  socket.write(`HTTP/1.1 ${status} ${message}\r\n${headers}Connection: close\r\nContent-Length: 0\r\n\r\n`);
   socket.destroy();
 }
 
@@ -43,6 +45,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(CollabGateway.name);
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_PAYLOAD_BYTES });
   private readonly alive = new WeakMap<WebSocket, boolean>();
+  private readonly handshakes = new TokenBucket(COLLAB_HANDSHAKES_PER_SECOND, COLLAB_HANDSHAKE_BURST);
   private heartbeat: NodeJS.Timeout | null = null;
 
   constructor(
@@ -51,6 +54,7 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
     private readonly access: DocumentAccessService,
     private readonly sessions: CollabSessionService,
     private readonly prisma: PrismaService,
+    private readonly metrics: CollabMetrics,
     @Inject(appConfig.KEY) private readonly config: ConfigType<typeof appConfig>,
   ) {}
 
@@ -76,6 +80,11 @@ export class CollabGateway implements OnApplicationBootstrap, OnModuleDestroy {
 
     const origin = req.headers.origin;
     if (origin && !this.config.corsOrigins.includes(origin)) return rejectUpgrade(socket, 403, 'Forbidden');
+
+    if (!this.handshakes.tryTake()) {
+      this.metrics.handshakesThrottled.inc();
+      return rejectUpgrade(socket, 503, 'Service Unavailable', `Retry-After: ${this.handshakes.retryAfterSeconds()}\r\n`);
+    }
 
     const verified = target.token ? await this.tokens.verifyWithExpiry(target.token) : null;
     if (!verified) return rejectUpgrade(socket, 401, 'Unauthorized');

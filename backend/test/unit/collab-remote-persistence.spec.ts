@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as Y from 'yjs';
-import { COLLAB_REMOTE_CONFIRM_MS } from '../../src/constants/index.js';
+import { COLLAB_PUBLISH_BATCH_MS, COLLAB_REMOTE_CONFIRM_MS } from '../../src/constants/index.js';
 import type { CollabEvent } from '../../src/modules/collab-gateway/bus/collab-events.js';
 import { CollabSessionService } from '../../src/modules/collab-gateway/collab-session.service.js';
 
@@ -74,7 +74,7 @@ function instance(id: string, hub: Hub, base: Uint8Array) {
     { contentChanged: () => Promise.resolve() } as never,
     {} as never,
     bus as never,
-    { sessions: metric(), connections: metric(), updatesApplied: metric(), updatesRejected: metric(), flushes: metric(), flushDuration: metric() } as never,
+    { sessions: metric(), connections: metric(), updatesApplied: metric(), updatesRejected: metric(), updatesPublished: metric(), flushes: metric(), flushDuration: metric() } as never,
     { persistDebounceMs: 50, snapshotIntervalMs: 3_600_000, compactionThreshold: 200, flushConcurrency: 5 } as never,
   );
   service.onModuleInit();
@@ -114,7 +114,7 @@ describe('collab sessions on several gateway instances', () => {
 
     a.store.hang = true;
     sessionA.doc.getText('t').insert(5, 'typed on A');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(COLLAB_PUBLISH_BATCH_MS);
     a.bus.online = false;
     expect(sessionB.doc.getText('t').toJSON()).toBe('base typed on A');
 
@@ -149,7 +149,7 @@ describe('collab sessions on several gateway instances', () => {
 
     a.store.hang = true;
     sessionA.doc.getText('t').insert(5, 'before shutdown');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(COLLAB_PUBLISH_BATCH_MS);
     a.bus.online = false;
 
     await b.service.onModuleDestroy();
@@ -170,7 +170,7 @@ describe('collab sessions on several gateway instances', () => {
     await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS - 6_000);
     a.store.hang = true;
     sessionA.doc.getText('t').insert(6, 'Y');
-    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(COLLAB_PUBLISH_BATCH_MS);
     a.bus.online = false;
 
     await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS * 2);

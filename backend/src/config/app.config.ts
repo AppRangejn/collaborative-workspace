@@ -41,5 +41,6 @@ export const appConfig = registerAs('app', () => {
     swaggerEnabled: parseBoolean(process.env.SWAGGER_ENABLED) ?? profile.swaggerEnabled,
     trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
     metricsToken: process.env.METRICS_TOKEN || null,
+    queueWorkersEnabled: parseBoolean(process.env.QUEUE_WORKERS_ENABLED) ?? true,
   };
 });

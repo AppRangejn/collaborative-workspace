@@ -6,6 +6,8 @@ export const QUEUES = {
   STORAGE_CLEANUP: 'storage-cleanup',
 } as const;
 
+export const QUEUE_WORKER_OPTIONS = { autorun: false } as const;
+
 export type QueueName = (typeof QUEUES)[keyof typeof QUEUES];
 
 export const JOBS = {
