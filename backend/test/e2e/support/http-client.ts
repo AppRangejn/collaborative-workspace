@@ -16,14 +16,19 @@ export class HttpClient {
     private readonly baseUrl: string,
     private readonly token?: string,
     private readonly shareToken?: string,
+    private readonly extraHeaders: Record<string, string> = {},
   ) {}
 
   withToken(token: string): HttpClient {
-    return new HttpClient(this.baseUrl, token, this.shareToken);
+    return new HttpClient(this.baseUrl, token, this.shareToken, this.extraHeaders);
   }
 
   withShareToken(shareToken: string): HttpClient {
-    return new HttpClient(this.baseUrl, this.token, shareToken);
+    return new HttpClient(this.baseUrl, this.token, shareToken, this.extraHeaders);
+  }
+
+  withHeaders(headers: Record<string, string>): HttpClient {
+    return new HttpClient(this.baseUrl, this.token, this.shareToken, { ...this.extraHeaders, ...headers });
   }
 
   get<T>(path: string): Promise<HttpResponse<T>> {
@@ -47,7 +52,7 @@ export class HttpClient {
   }
 
   private async request<T>(method: string, path: string, body?: unknown): Promise<HttpResponse<T>> {
-    const headers: Record<string, string> = {};
+    const headers: Record<string, string> = { ...this.extraHeaders };
     if (body !== undefined) headers['content-type'] = 'application/json';
     if (this.token) headers.authorization = `Bearer ${this.token}`;
     if (this.shareToken) headers['x-share-token'] = this.shareToken;

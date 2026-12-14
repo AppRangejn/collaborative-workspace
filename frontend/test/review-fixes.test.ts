@@ -20,3 +20,15 @@ describe('edge middleware configuration', () => {
     await expect(middleware(new NextRequest('http://localhost:3000/workspaces'))).rejects.toThrow(/JWT_ACCESS_SECRET/);
   });
 });
+
+describe('security headers', () => {
+  it('forbids framing and MIME sniffing on every route', async () => {
+    const { default: config } = await import('../next.config');
+    const rules = (await config.headers?.()) ?? [];
+    const all = rules.find((rule) => rule.source === '/:path*');
+    const headers = Object.fromEntries((all?.headers ?? []).map((header) => [header.key, header.value]));
+    expect(headers['X-Frame-Options']).toBe('DENY');
+    expect(headers['Content-Security-Policy']).toContain("frame-ancestors 'none'");
+    expect(headers['X-Content-Type-Options']).toBe('nosniff');
+  });
+});

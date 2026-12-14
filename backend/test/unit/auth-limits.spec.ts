@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { Logger } from '@nestjs/common';
+import { describe, expect, it, vi } from 'vitest';
 import type { Redis } from 'ioredis';
 import { LOGIN_LIMITS } from '../../src/constants/index.js';
-import { trackByRefreshToken, trackByUser, trackGlobally } from '../../src/infrastructure/throttler/throttle-trackers.js';
+import { trackByRefreshToken, trackByUser } from '../../src/infrastructure/throttler/throttle-trackers.js';
 import { LoginAttemptsService } from '../../src/modules/auth/login-attempts.service.js';
 
 class FakeRedis {
@@ -21,17 +22,21 @@ class FakeRedis {
   }
 
   multi() {
-    const ops: (() => void)[] = [];
+    const ops: (() => [null, number])[] = [];
     const chain = {
       incr: (key: string) => {
-        ops.push(() => this.values.set(key, (this.values.get(key) ?? 0) + 1));
+        ops.push(() => {
+          const next = (this.values.get(key) ?? 0) + 1;
+          this.values.set(key, next);
+          return [null, next];
+        });
         return chain;
       },
-      pexpire: () => chain,
-      exec: () => {
-        ops.forEach((op) => op());
-        return Promise.resolve([]);
+      pexpire: () => {
+        ops.push(() => [null, 1]);
+        return chain;
       },
+      exec: () => Promise.resolve(ops.map((op) => op())),
     };
     return chain;
   }
@@ -47,13 +52,19 @@ describe('rate-limit trackers do not depend on a client-controlled IP', () => {
     expect(b).toBe(a);
   });
 
-  it('keys refresh by the token hash and registration by a single global bucket', async () => {
+  it('keys refresh by the token hash, not by the client IP', async () => {
     const first = await trackByRefreshToken(request({ ip: '198.51.100.1', body: { refreshToken: 'token-value-1234567890' } }));
     const second = await trackByRefreshToken(request({ ip: '198.51.100.9', body: { refreshToken: 'token-value-1234567890' } }));
     expect(first).toMatch(/^refresh:[0-9a-f]{64}$/);
     expect(second).toBe(first);
     expect(first).not.toContain('token-value');
-    expect(await trackGlobally()).toBe('global');
+  });
+
+  it('never puts every anonymous client into one shared bucket that a single attacker could exhaust', async () => {
+    const a = await trackByUser(request({ ip: '198.51.100.1' }));
+    const b = await trackByUser(request({ ip: '198.51.100.2' }));
+    expect(a).toBe('ip:198.51.100.1');
+    expect(b).not.toBe(a);
   });
 });
 
@@ -75,9 +86,13 @@ describe('LoginAttemptsService', () => {
     await expect(attempts.assertAllowed('other@x.test')).resolves.toBeUndefined();
   });
 
-  it('caps password spraying across many accounts with a global failure budget', async () => {
+  it('does not lock everyone out when failures pile up across many accounts, it only raises an alert', async () => {
     const { attempts } = setup();
-    for (let i = 0; i < LOGIN_LIMITS.GLOBAL_FAILURES; i++) await attempts.recordFailure(`user-${i}@x.test`);
-    await expect(attempts.assertAllowed('fresh@x.test')).rejects.toMatchObject({ code: 'TOO_MANY_REQUESTS' });
+    const warn = vi.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    for (let i = 0; i < LOGIN_LIMITS.ALERT_FAILURES + 5; i++) await attempts.recordFailure(`user-${i}@x.test`);
+    await expect(attempts.assertAllowed('fresh@x.test')).resolves.toBeUndefined();
+    const alerts = warn.mock.calls.filter(([entry]) => (entry as { event?: string }).event === 'auth.login_failure_spike');
+    expect(alerts).toHaveLength(1);
+    warn.mockRestore();
   });
 });
