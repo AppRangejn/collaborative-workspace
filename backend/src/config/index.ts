@@ -3,7 +3,6 @@ export * from './app.config.js';
 export * from './auth.config.js';
 export * from './billing.config.js';
 export * from './collab.config.js';
-export * from './config.module.js';
 export * from './database.config.js';
 export * from './frontend.config.js';
 export * from './redis.config.js';

@@ -155,4 +155,61 @@ describe('collab sessions on several gateway instances', () => {
     await b.service.onModuleDestroy();
     expect(textOf(b.store.persisted, base)).toBe('base before shutdown');
   });
+
+  it('saves a later edit when the author dies after an earlier edit was confirmed', async () => {
+    const hub = new Hub();
+    const a = instance('a', hub, base);
+    const b = instance('b', hub, base);
+    const sessionA = await open(a.service);
+    await open(b.service);
+
+    sessionA.doc.getText('t').insert(5, 'X');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(a.store.persisted).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS - 6_000);
+    a.store.hang = true;
+    sessionA.doc.getText('t').insert(6, 'Y');
+    await vi.advanceTimersByTimeAsync(0);
+    a.bus.online = false;
+
+    await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS * 2);
+    expect(b.store.persisted).toHaveLength(1);
+    expect(textOf([...a.store.persisted, ...b.store.persisted], base)).toBe('base XY');
+  });
+
+  it('does not write a sync answer again when the answering instance has already saved everything', async () => {
+    const hub = new Hub();
+    const a = instance('a', hub, base);
+    const b = instance('b', hub, base);
+    const sessionA = await open(a.service);
+
+    sessionA.doc.getText('t').insert(5, 'saved by A');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(a.store.persisted).toHaveLength(1);
+
+    const sessionB = await open(b.service);
+    expect(sessionB.doc.getText('t').toJSON()).toBe('base saved by A');
+
+    await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS * 2);
+    expect(b.store.persisted).toHaveLength(0);
+  });
+
+  it('writes a sync answer itself when the answering instance still had unsaved edits and died', async () => {
+    const hub = new Hub();
+    const a = instance('a', hub, base);
+    const b = instance('b', hub, base);
+    const sessionA = await open(a.service);
+
+    a.store.hang = true;
+    sessionA.doc.getText('t').insert(5, 'unsaved on A');
+    await vi.advanceTimersByTimeAsync(0);
+
+    const sessionB = await open(b.service);
+    a.bus.online = false;
+    expect(sessionB.doc.getText('t').toJSON()).toBe('base unsaved on A');
+
+    await vi.advanceTimersByTimeAsync(COLLAB_REMOTE_CONFIRM_MS * 2);
+    expect(textOf(b.store.persisted, base)).toBe('base unsaved on A');
+  });
 });

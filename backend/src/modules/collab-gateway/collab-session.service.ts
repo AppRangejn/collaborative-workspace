@@ -56,6 +56,7 @@ interface Session {
   flushTimer: NodeJS.Timeout | null;
   idleTimer: NodeJS.Timeout | null;
   flushing: Promise<void>;
+  saving: boolean;
   lastSnapshotAt: number;
   closed: boolean;
   closeCode: number;
@@ -186,6 +187,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       flushTimer: null,
       idleTimer: null,
       flushing: Promise.resolve(),
+      saving: false,
       lastSnapshotAt,
       closed: false,
       closeCode: 1000,
@@ -327,7 +329,10 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       session.flushTimer = null;
     }
     const unconfirmed = this.unconfirmedRemote(session, includeAllRemote);
-    if (session.pending.length === 0 && unconfirmed.length === 0) return true;
+    if (session.pending.length === 0 && unconfirmed.length === 0) {
+      this.scheduleRemoteCheck(session);
+      return true;
+    }
 
     const updates = session.pending;
     const editorId = session.pendingEditorId;
@@ -337,6 +342,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
     const end = this.metrics.flushDuration.startTimer();
     let change;
+    session.saving = true;
     try {
       change = await this.store.persist(
         session.documentId,
@@ -353,6 +359,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       if (!session.closed) session.flushTimer = setTimeout(() => void this.flushSession(session), this.config.persistDebounceMs * 2);
       return false;
     } finally {
+      session.saving = false;
       end();
     }
 
@@ -501,13 +508,15 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     if (!session || session.closed) return;
     const missing = Y.encodeStateAsUpdate(session.doc, Buffer.from(event.stateVector, 'base64'));
     if (missing.length <= 2) return;
+    const stored = !session.saving && session.pending.length === 0 && session.remotePending.size === 0;
     await this.bus.publish({
       type: 'document-update',
       documentId: event.documentId,
       update: Buffer.from(missing).toString('base64'),
       origin: this.bus.instanceId,
+      stored,
     });
-    this.logger.log({ event: 'collab.sync_answered', documentId: event.documentId, bytes: missing.length });
+    this.logger.log({ event: 'collab.sync_answered', documentId: event.documentId, bytes: missing.length, stored });
   }
 
   private async onFlushRequest(event: CollabEventOf<'flush-request'>): Promise<void> {
