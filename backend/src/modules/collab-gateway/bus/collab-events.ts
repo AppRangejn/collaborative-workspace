@@ -1,5 +1,5 @@
 export type CollabEvent =
-  | { type: 'access-changed'; workspaceId?: string; documentIds?: string[] }
+  | { type: 'access-changed'; workspaceId?: string; documentIds?: string[]; userIds?: string[] }
   | { type: 'documents-deleted'; documentIds: string[] }
   | { type: 'document-update'; documentId: string; update: string; origin: string; stored?: boolean }
   | { type: 'updates-persisted'; documentId: string; hashes: string[]; origin: string }

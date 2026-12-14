@@ -49,7 +49,7 @@ describe('local edits are merged before they go to other gateway instances', () 
         load: () => Promise.resolve({ doc: new Y.Doc(), pendingUpdates: 0 }),
         persist: (documentId: string, update: Uint8Array) => {
           persisted.push(update);
-          return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, stored: true, publicationSlug: null });
+          return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, contentChanged: true, stored: true, publicationSlug: null });
         },
       } as never,
       { lastSnapshotAt: () => Promise.resolve(new Date()), createSnapshot: () => Promise.resolve() } as never,

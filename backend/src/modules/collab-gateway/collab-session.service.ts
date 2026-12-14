@@ -18,6 +18,7 @@ import {
 } from '../../constants/index.js';
 import { SnapshotReason } from '../../generated/prisma/enums.js';
 import { DocumentAccessService } from '../documents/access/document-access.service.js';
+import type { DocumentPermissions } from '../documents/access/permissions.js';
 import { sanitizeAwarenessUpdate } from './awareness-guard.js';
 import { CollabBusService } from './bus/collab-bus.service.js';
 import type { CollabEventOf } from './bus/collab-events.js';
@@ -410,10 +411,12 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     void this.bus.markLive(session.documentId, true).catch(() => undefined);
 
     try {
-      await this.notifier.contentChanged(session.documentId, change.workspaceId, {
-        treeChanged: change.titleChanged,
-        publicationSlug: change.publicationSlug,
-      });
+      if (change.contentChanged) {
+        await this.notifier.contentChanged(session.documentId, change.workspaceId, {
+          treeChanged: change.titleChanged,
+          publicationSlug: change.publicationSlug,
+        });
+      }
       await this.maybeSnapshot(session);
     } catch (error) {
       this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });
@@ -580,9 +583,25 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
         (event.documentIds?.includes(session.documentId) ?? false),
     );
     for (const session of affected) {
-      for (const connection of session.connections.values()) {
-        await this.recheckAccess(session, connection);
-      }
+      const targets = [...session.connections.values()].filter(
+        (connection) => !event.userIds || event.userIds.includes(connection.userId),
+      );
+      await this.recheckConnections(session, targets);
+    }
+  }
+
+  private async recheckConnections(session: Session, connections: CollabConnection[]): Promise<void> {
+    const direct = connections.filter((connection) => !connection.shareToken);
+    const viaLink = connections.filter((connection) => connection.shareToken);
+    const [permissions] = await Promise.all([
+      this.access.permissionsAmong(
+        session.documentId,
+        direct.map((connection) => connection.userId),
+      ),
+      ...viaLink.map((connection) => this.recheckAccess(session, connection)),
+    ]);
+    for (const connection of direct) {
+      this.applyAccess(session, connection, permissions.get(connection.userId) ?? null, null);
     }
   }
 
@@ -592,16 +611,25 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       documentId: session.documentId,
       shareToken: connection.shareToken,
     });
+    this.applyAccess(session, connection, access?.permissions ?? null, access?.linkExpiresAt ?? null);
+  }
+
+  private applyAccess(
+    session: Session,
+    connection: CollabConnection,
+    permissions: DocumentPermissions | null,
+    linkExpiresAt: Date | null,
+  ): void {
     if (!session.connections.has(connection.socket)) return;
-    if (!access?.permissions.canView) {
+    if (!permissions?.canView) {
       this.clearAccessTimer(connection);
       connection.socket.close(WS_CLOSE.FORBIDDEN, 'Access revoked');
       this.logger.log({ event: 'collab.access_revoked', documentId: session.documentId, userId: connection.userId });
-    } else if (access.permissions.canEdit !== connection.canEdit) {
+    } else if (permissions.canEdit !== connection.canEdit) {
       this.clearAccessTimer(connection);
       connection.socket.close(WS_CLOSE.PERMISSIONS_CHANGED, 'Permissions changed');
     } else {
-      this.scheduleAccessCheck(session, connection, access.linkExpiresAt);
+      this.scheduleAccessCheck(session, connection, linkExpiresAt);
     }
   }
 

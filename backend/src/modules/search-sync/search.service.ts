@@ -2,7 +2,7 @@ import { Injectable } from '@nestjs/common';
 import { NotFoundAppException } from '../../common/exceptions/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { SearchQueryDto, SearchResultDto } from './dto/search.dto.js';
-import { buildTsQuery, HEADLINE_OPTIONS, parseHeadline } from './search-query.js';
+import { buildTsQuery, HEADLINE_OPTIONS, HEADLINE_SOURCE_CHARS, parseHeadline } from './search-query.js';
 
 interface SearchRow {
   id: string;
@@ -46,7 +46,7 @@ export class SearchService {
         LIMIT ${query.limit ?? 20}
       )
       SELECT hits.id, hits.title, hits.parent_id, hits.rank::float8 AS rank,
-             ts_headline('simple', left(hits.content_text, 20000), q.query, ${HEADLINE_OPTIONS}) AS headline
+             ts_headline('simple', left(hits.content_text, ${HEADLINE_SOURCE_CHARS}::int), q.query, ${HEADLINE_OPTIONS}) AS headline
       FROM hits CROSS JOIN q
       ORDER BY hits.rank DESC, hits.updated_at DESC`;
 

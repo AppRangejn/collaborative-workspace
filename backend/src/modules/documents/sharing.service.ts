@@ -63,7 +63,7 @@ export class SharingService {
       create: { documentId, userId: user.id, level: dto.level, grantedById: actorId },
       update: { level: dto.level, grantedById: actorId },
     });
-    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId] });
+    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId], userIds: [user.id] });
     await this.notifications.add(
       JOBS.NOTIFY_DOCUMENT_SHARED,
       {
@@ -84,7 +84,7 @@ export class SharingService {
     await this.access.require({ userId: actorId, documentId }, 'manage');
     const { count } = await this.prisma.documentShare.deleteMany({ where: { documentId, userId } });
     if (count === 0) throw new NotFoundAppException('Share');
-    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId] });
+    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId], userIds: [userId] });
     this.logger.log({ event: 'document.unshared', documentId, userId, actorId });
   }
 

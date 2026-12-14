@@ -185,7 +185,7 @@ export class InvitationsService {
           });
         }
       });
-      await this.collabBus.publish({ type: 'access-changed', workspaceId: invitation.workspaceId });
+      await this.collabBus.publish({ type: 'access-changed', workspaceId: invitation.workspaceId, userIds: [user.id] });
       this.logger.log({ event: 'workspace.invitation_accepted', workspaceId: invitation.workspaceId, userId: user.id });
     }
     return this.workspaces.get(user.id, invitation.workspaceId);

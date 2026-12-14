@@ -98,6 +98,7 @@ describe('collab room flushes share a bounded number of database writes', () => 
           workspaceId: 'w',
           contentVersion: 1,
           titleChanged: false,
+          contentChanged: true,
           stored: true,
           publicationSlug: null,
         };

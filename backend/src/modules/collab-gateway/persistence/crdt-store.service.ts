@@ -21,8 +21,13 @@ export interface PersistedChange {
   workspaceId: string;
   contentVersion: number;
   titleChanged: boolean;
+  contentChanged: boolean;
   stored: boolean;
   publicationSlug: string | null;
+}
+
+function projectionHash(content: DocumentContent): string {
+  return sha256Hex(JSON.stringify([content.text, content.blocks]));
 }
 
 const CRDT_TX_OPTIONS = { maxWait: COLLAB_TX_MAX_WAIT_MS, timeout: COLLAB_TX_TIMEOUT_MS };
@@ -60,7 +65,13 @@ export class CrdtStoreService {
       await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
       const before = await tx.document.findUniqueOrThrow({
         where: { id: documentId },
-        select: { workspaceId: true, title: true, contentVersion: true, publication: { select: { slug: true } } },
+        select: {
+          workspaceId: true,
+          title: true,
+          contentHash: true,
+          contentVersion: true,
+          publication: { select: { slug: true } },
+        },
       });
       const publicationSlug = before.publication?.slug ?? null;
       const { count } = await tx.documentUpdate.createMany({
@@ -73,6 +84,7 @@ export class CrdtStoreService {
           workspaceId: before.workspaceId,
           contentVersion: before.contentVersion,
           titleChanged: false,
+          contentChanged: false,
           stored: false,
           publicationSlug,
         };
@@ -81,25 +93,34 @@ export class CrdtStoreService {
       const { doc, updates } = await this.loadInTransaction(tx, documentId);
       try {
         const content = this.safeExtract(documentId, doc);
-        const updated = await tx.document.update({
-          where: { id: documentId },
-          data: {
-            ...(content && {
+        const contentHash = content ? projectionHash(content) : null;
+        const contentChanged =
+          content !== null && (contentHash !== before.contentHash || content.title !== before.title);
+        let contentVersion = before.contentVersion;
+        if (contentChanged) {
+          const updated = await tx.document.update({
+            where: { id: documentId },
+            data: {
               title: content.title,
               contentText: content.text,
               contentBlocks: content.blocks as unknown as Prisma.InputJsonValue,
+              contentHash,
               contentVersion: { increment: 1 },
-            }),
-            ...(editorId && { lastEditedById: editorId }),
-          },
-          select: { workspaceId: true, contentVersion: true },
-        });
+              ...(editorId && { lastEditedById: editorId }),
+            },
+            select: { contentVersion: true },
+          });
+          contentVersion = updated.contentVersion;
+        } else if (content === null && editorId) {
+          await tx.document.update({ where: { id: documentId }, data: { lastEditedById: editorId }, select: { id: true } });
+        }
         if (updates.length >= this.config.compactionThreshold) await this.compactInTransaction(tx, documentId, doc, updates);
         return {
           documentId,
-          workspaceId: updated.workspaceId,
-          contentVersion: updated.contentVersion,
-          titleChanged: content !== null && before.title !== content.title,
+          workspaceId: before.workspaceId,
+          contentVersion,
+          titleChanged: contentChanged && before.title !== content.title,
+          contentChanged,
           stored: true,
           publicationSlug,
         };

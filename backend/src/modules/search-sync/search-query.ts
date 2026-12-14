@@ -1,4 +1,6 @@
 const MAX_TERMS = 8;
+export const MIN_PREFIX_LENGTH = 3;
+export const HEADLINE_SOURCE_CHARS = 4000;
 const START = '[[hl]]';
 const STOP = '[[/hl]]';
 
@@ -7,7 +9,10 @@ export const HEADLINE_OPTIONS = `StartSel=${START}, StopSel=${STOP}, MaxFragment
 export function buildTsQuery(input: string): string | null {
   const terms = input.normalize('NFKC').toLowerCase().match(/[\p{L}\p{N}]+/gu)?.slice(0, MAX_TERMS) ?? [];
   if (terms.length === 0) return null;
-  return terms.map((term, index) => (index === terms.length - 1 ? `${term}:*` : term)).join(' & ');
+  const last = terms.length - 1;
+  return terms
+    .map((term, index) => (index === last && term.length >= MIN_PREFIX_LENGTH ? `${term}:*` : term))
+    .join(' & ');
 }
 
 export function parseHeadline(headline: string): { text: string; highlight: boolean }[] {

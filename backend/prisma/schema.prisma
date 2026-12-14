@@ -208,6 +208,7 @@ model Document {
   icon           String?   @db.VarChar(64)
   contentText    String    @default("") @map("content_text")
   contentBlocks  Json      @default("[]") @map("content_blocks")
+  contentHash    String?   @map("content_hash") @db.Char(64)
   contentVersion Int       @default(0) @map("content_version")
   createdById    String?   @map("created_by_id") @db.Uuid
   lastEditedById String?   @map("last_edited_by_id") @db.Uuid

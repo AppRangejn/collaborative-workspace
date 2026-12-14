@@ -128,7 +128,7 @@ export class WorkspacesService {
       data: { role: dto.role },
       include: { user: true },
     });
-    await this.collabBus.publish({ type: 'access-changed', workspaceId });
+    await this.collabBus.publish({ type: 'access-changed', workspaceId, userIds: [memberId] });
     this.logger.log({ event: 'workspace.member_role_changed', workspaceId, memberId, role: dto.role, actorId });
     return { user: toUserDto(updated.user), role: updated.role, joinedAt: updated.joinedAt.toISOString() };
   }
@@ -146,7 +146,7 @@ export class WorkspacesService {
       throw new ForbiddenAppException('Your role cannot remove this member');
     }
     await this.prisma.workspaceMember.delete({ where: { workspaceId_userId: { workspaceId, userId: memberId } } });
-    await this.collabBus.publish({ type: 'access-changed', workspaceId });
+    await this.collabBus.publish({ type: 'access-changed', workspaceId, userIds: [memberId] });
     this.logger.log({ event: 'workspace.member_removed', workspaceId, memberId, actorId });
   }
 }

@@ -14,6 +14,12 @@ describe('buildTsQuery', () => {
     expect(buildTsQuery('  &&| !!  ')).toBeNull();
   });
 
+  it('does not turn a too short last term into a prefix match', () => {
+    expect(buildTsQuery('release no')).toBe('release & no');
+    expect(buildTsQuery('п')).toBe('п');
+    expect(buildTsQuery('пла')).toBe('пла:*');
+  });
+
   it('limits the number of terms', () => {
     expect(buildTsQuery('a b c d e f g h i j')?.split(' & ')).toHaveLength(8);
   });
