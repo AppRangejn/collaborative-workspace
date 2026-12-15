@@ -1,276 +1,566 @@
 # Collab Docs
 
-Маленький Notion: воркспейси, вкладені сторінки, спільне редагування в реальному часі на Yjs, коментарі, історія версій, публічні сторінки з SSR/ISR, пошук і мок-підписка з лімітами.
+A small Notion: workspaces, nested pages, real-time collaborative editing on Yjs, comments and mentions, version
+history, public pages rendered with SSR/ISR, full-text search and a mock subscription with plan limits.
 
-## Швидкий старт
+## Quick start
 
 ```bash
 cp .env.example .env
 docker compose up --build
 ```
 
-- застосунок — http://localhost:3000
-- API — http://localhost:4000/api/v1, Swagger — http://localhost:4000/api/docs
-- collab WebSocket — ws://localhost:4001/collab
-- health і метрики — http://localhost:4000/health, http://localhost:4000/metrics (у dev без токена; на staging і в production потрібен `Authorization: Bearer $METRICS_TOKEN`)
-- консоль MinIO — http://localhost:9001
+- app: http://localhost:3000
+- API: http://localhost:4000/api/v1, Swagger: http://localhost:4000/api/docs
+- collab WebSocket: ws://localhost:4001/collab
+- health and metrics: http://localhost:4000/health, http://localhost:4000/metrics (no token in development; staging
+  and production require `Authorization: Bearer $METRICS_TOKEN`)
+- MinIO console: http://localhost:9001
 
-Міграції накатує одноразовий сервіс `migrate`, бакет для файлів створює API при старті. Якщо якийсь порт зайнятий, поміняйте відповідний `*_HOST_PORT` у `.env`. `api` і `collab` мають healthcheck на `/health` (БД і Redis, в API ще й сховище), і `web` стартує лише після того, як обидва реально готові, а не просто запустили контейнер.
+Migrations are applied by the one-shot `migrate` service; the API creates the file bucket on start. If a port is
+taken, change the matching `*_HOST_PORT` in `.env`. `api` and `collab` have a healthcheck on `/health` (database and
+Redis, plus storage for the API), and `web` starts only once both are actually ready.
 
-Про MinIO: офіційні образи й бінарники MinIO більше не роздаються, тому `infra/minio/Dockerfile` збирає сервер з офіційного вихідного коду (тег `RELEASE.2025-10-15T17-29-55Z`). Перша збірка займає кілька хвилин, далі береться з кешу.
+MinIO: official MinIO images and binaries are no longer distributed, so `infra/minio/Dockerfile` builds the server
+from the official source (tag `RELEASE.2025-10-15T17-29-55Z`). The first build takes a few minutes, then it is cached.
 
-Без Docker для самого застосунку:
+Without Docker for the application itself:
 
 ```bash
 docker compose up -d postgres redis minio
 cd backend && npm install && npx prisma migrate dev
-npm run start:dev            # API
-npm run start:collab:dev     # collab-шлюз
+npm run start:dev            # API (also runs the queue workers unless QUEUE_WORKERS_ENABLED=false)
+npm run start:collab:dev     # collab gateway
 cd ../frontend && npm install && npm run dev
 ```
 
-## Що всередині
+Node.js 22.15 or newer is required (built-in `zlib.zstdCompress` for version snapshots; Docker and CI use `node:22`).
+
+### Configuration and secrets
+
+Configuration is read from one `.env` file in the repository root per profile: `.env` for development, `.env.staging`
+for staging (templates: `.env.example`, `.env.staging.example`), `.env.test` for tests. The backend refuses to start
+when a variable is missing. Secrets live only in these files.
+
+After pulling these changes, update your local `.env` / `.env.test` from `.env.example`:
+
+| Variable | Used by | Purpose |
+|---|---|---|
+| `JWT_PRIVATE_KEY` | API only | Ed25519 private key (base64 PKCS#8 DER or PEM) that signs access tokens and collab tickets |
+| `JWT_PUBLIC_KEY` | API, collab, worker, web | Matching public key (base64 SPKI DER or PEM); the only key the frontend gets |
+| `INTERNAL_API_SECRET` | API, web | Server-to-server calls from Next.js (rate-limit bypass for public pages, slug existence checks) |
+| `FRONTEND_REVALIDATE_SECRET` | worker, web | Only for `POST /api/revalidate` from the worker to Next.js |
+| `TRUSTED_PROXY_HOPS` | web | Number of reverse proxies in front of Next.js that append to `X-Forwarded-For` (0 = exposed directly) |
+
+`JWT_ACCESS_SECRET` no longer exists. Generate a key pair with `npm run keys:generate` in `backend/`. `.env.example`
+contains a development key pair; staging and production refuse to start with it, with any value from the examples
+(`dev-…`, `change-me`, `minioadmin`, `<…>` placeholders), with a private key that does not match the public key, or
+when one secret is reused for two purposes (`INTERNAL_API_SECRET`, `FRONTEND_REVALIDATE_SECRET`,
+`BILLING_WEBHOOK_SECRET`, `JWT_REFRESH_SECRET`).
+
+Optional variables: `INTERNAL_BIND_ADDRESS` (host address for Postgres, Redis, the API and the MinIO console,
+default `127.0.0.1`), `DATABASE_POOL_SIZE` (Postgres pool per process, default 10), `POSTGRES_SHARED_BUFFERS`,
+`POSTGRES_EFFECTIVE_CACHE_SIZE`, `POSTGRES_WORK_MEM` (Postgres memory in compose, default 256MB, 1GB, 8MB),
+`REDIS_CACHE_URL` (separate Redis for caches), `QUEUE_WORKERS_ENABLED` (run queue workers in this process, default
+true). In Docker the application talks to Postgres through PgBouncer in transaction mode, while migrations connect
+directly because `prisma migrate` holds a session advisory lock. Validation runs at application start, not when the
+config is imported, so backend unit tests need no `.env`, as in CI.
+
+## Layout
 
 ```
-backend/    NestJS: REST API (порт 4000) і collab-шлюз (порт 4001) — один проєкт, два процеси
-frontend/   Next.js 16, App Router
-infra/minio/  збірка MinIO з вихідного коду
-docker-compose.yml   postgres, pgbouncer, redis, redis-cache, minio, migrate, api, worker, collab, web
-.github/workflows/   backend-ci.yml, frontend-ci.yml
+backend/            NestJS: REST API (port 4000), collab gateway (port 4001) and queue worker — one project, three entrypoints
+frontend/           Next.js 16, App Router
+infra/minio/        MinIO built from source
+docker-compose.yml  postgres, pgbouncer, redis, redis-cache, minio, migrate, api, worker, collab, web
+.github/workflows/  backend-ci.yml, frontend-ci.yml
+docs/               tz.md (specification), review-todo.md (review checklist and accepted decisions)
 ```
 
-Модулі бекенду: `auth`, `workspaces`, `documents`, `collab-gateway`, `comments`, `search-sync`, `billing`, `notifications`. Інфраструктура (Prisma, Redis, BullMQ, S3, логер, метрики) лежить окремо в `infrastructure/`.
+Backend modules: `auth`, `workspaces`, `documents`, `collab-gateway`, `comments`, `search-sync`, `billing`,
+`notifications`. Infrastructure (Prisma, Redis, BullMQ, S3, logger, metrics) lives in `infrastructure/`.
 
-Collab-шлюз винесений в окремий процес, бо він тримає відкриті сокети й документи в пам'яті. Його можна перезапускати й масштабувати окремо від REST. API і шлюз спілкуються через Redis pub/sub: «запиши зміни зараз», «у когось змінились права», «документ видалили». Через той самий канал інстанси шлюзу обмінюються правками, підтвердженнями запису й state vector при відкритті кімнати. Воркери BullMQ (пошук, ревалідація, сповіщення, webhook білінгу, очищення сховища) у Docker працюють в окремому контейнері `worker` з тим самим образом, що й API: `dist/worker.main.js` піднімає ті самі модулі без HTTP. API з `QUEUE_WORKERS_ENABLED=false` лише ставить задачі в черги. Без змінної воркери стартують у процесі API, тож локальний запуск без Docker і тести працюють одним процесом; окремо воркер запускається через `npm run start:worker:dev`. Правки, що накопичились у шлюзі за 40 мс, зливаються через `Y.mergeUpdates` і йдуть в інші інстанси одним повідомленням Redis; ця ж злита пачка — одиниця запису й підтвердження між інстансами, тож хеші в `updates-persisted` збігаються з тим, що отримали інші. Slug публікації для ревалідації після правки береться в тій самій транзакції, що й запис, без окремого запиту. Курсор і виділення (awareness) шлюз розсилає іншим учасникам кімнати, а не назад автору.
+## Architecture
 
-## Вибір технологій
+The collab gateway is a separate process because it holds open sockets and documents in memory; it can be restarted
+and scaled independently of REST. The API and the gateway talk over Redis pub/sub: "flush your changes now", "someone's
+access changed", "a document was deleted", "a version is being restored". Gateway instances use the same channel to
+exchange edits, persistence confirmations and state vectors when a room opens.
 
-- **Auth — JWT access + refresh, а не Auth.js.** Бекенд — окремий сервіс, і collab-шлюз має сам перевіряти користувача під час WebSocket-handshake. JWT це дає без спільного сховища сесій. Access живе 15 хвилин, refresh — 30 днів і ротується при кожному використанні. Повторне використання старого refresh відкликає всю «родину» токенів. У браузері обидва лежать у httpOnly cookie.
-- **Пошук — Postgres full-text, а не Meilisearch.** На обсяг у тисячі сторінок на воркспейс його вистачає, і окремий сервіс не потрібен. Важливіше інше: перевірка прав іде в тому самому SQL-запиті, що й пошук, тому знайти чужу сторінку неможливо в принципі.
-- **ORM — Prisma.** Типізований клієнт і міграції. Там, де потрібен сирий SQL (`tsvector`, `FOR UPDATE`), використано `$queryRaw`.
-- **Редактор — TipTap + Yjs.** Блоки: абзац, заголовки H1–H3, маркований список, чекліст, код, зображення. Undo/redo (кнопки й `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`) працює через Yjs UndoManager: відкочуються тільки власні правки, чужі зміни в документі лишаються.
+BullMQ workers (document projection and compaction, search indexing, page revalidation, notifications, billing
+webhooks, storage cleanup) run in a separate `worker` container from the same image as the API:
+`dist/worker.main.js` starts the same modules without HTTP. With `QUEUE_WORKERS_ENABLED=false` the API only enqueues
+jobs. Without the variable the workers start inside the API process, so a local run without Docker and the tests work
+with one process; a separate worker is started with `npm run start:worker:dev`.
 
-## Next.js: що на сервері, що в браузері
+Edits that arrive at a gateway within 40 ms are merged with `Y.mergeUpdates` and sent to the other instances as one
+Redis message; the same merged batch is the unit of persistence and of confirmation between instances, so the hashes
+in `updates-persisted` match what the others received. Cursors and selections (awareness) are relayed to the other
+participants of the room, never back to the author.
 
-Принцип простий. Усе, що лише показує дані, — Server Component. Client Component з'являється тільки там, де потрібен стан браузера: сокет, редактор, drag & drop.
+## Technology choices
 
-- **Публічна сторінка `/p/[slug]`** — суто серверна, без клієнтського JS для вмісту. Дані кешуються через `'use cache'` з тегом сторінки (ISR). Meta-теги (title, description, Open Graph) беруться з вмісту документа. Сторінка нормально читається з вимкненим JavaScript.
-- **Дашборд воркспейсу, список воркспейсів, білінг, пошук, кошик** — Server Components зі streaming: кожен незалежний блок даних у своєму `<Suspense>` зі скелетоном, тому сторінка з'являється частинами, а не чекає найповільнішого запиту.
-- **Редактор, дерево сторінок, коментарі, версії, шеринг** — Client Components. Редактор тримає WebSocket, показує присутність і каретки інших людей і має індикатор офлайну.
-- **Server Actions** — для звичайних форм: вхід і реєстрація, створення воркспейсу, запрошення, ролі, оплата. Зміни самого тексту документа через Server Actions не йдуть: вони йдуть тільки через CRDT-сокет.
-- **Edge middleware** (`src/middleware.ts`) розділяє публічні й приватні маршрути. Він перевіряє JWT прямо на edge, неавторизованих відправляє на `/login`, заздалегідь оновлює токен, що ось-ось спливе, і додає correlation id. У Next 16 `middleware.ts` позначений deprecated на користь `proxy.ts`, але `proxy.ts` працює тільки в Node, а потрібен саме edge.
-- **BFF.** Клієнтські компоненти ходять у `/api/proxy/*`, який підставляє токен із cookie, тож access-токен не потрапляє в JS і в HTML сторінки. WebSocket не може передати httpOnly cookie на інший порт, тому перед кожним підключенням клієнт бере в `/api/auth/collab-ticket?documentId=…` квиток для шлюзу: Next від імені користувача викликає `POST /auth/collab-ticket`, і API підписує JWT з `typ: collab`, ID документа й часом закінчення сесії. Квиток діє 60 секунд і лише для handshake, відкриває тільки свій документ, а REST-гард і middleware його не приймають, бо чекають `typ: access`. Квиток одноразовий: у ньому є власний `jti`, і шлюз при першому handshake записує його в головний Redis (`SET NX` на залишок життя квитка плюс 5 секунд на розбіжність годинників між інстансами), тож той самий квиток удруге отримує 401 ще до лімітів і запитів у БД. Ключ лежить у Redis з `noeviction`, а не в кеші, бо витіснений ключ знову дозволив би повтор. Украдений квиток чи квиток, що потрапив у лог проксі разом з URL сокета, не дає доступу ні до API, ні до інших сторінок, а після того, як ним підключився власник, уже нічого не відкриває. Раніше протягом тих 60 секунд один квиток відкривав скільки завгодно сокетів. Відкритий сокет живе до кінця сесії: шлюз закриває його з кодом 4001, коли спливає access-токен, з якого видано квиток, і клієнт перепідключається з новим квитком. Раніше браузер отримував сам access-токен (15 хвилин доступу до всього API), а сервер ще й вбудовував його в HTML сторінки документа. Сам проксі відхиляє шляхи з `.` і `..`, щоб через нормалізацію URL не можна було дістатися заборонених `auth` і `billing`.
-- **Типи.** Контракти між сервером і клієнтом описані в `src/lib/api/contracts.ts`, без `any`.
-- **Помилки на фронтенді** обробляються в одному місці: `lib/api/errors.ts` перетворює коди бекенду на зрозумілі повідомлення, а стан CRDT-з'єднання — в `editor/collab-status.ts`. На кожному ключовому екрані є стани завантаження, порожнього списку й помилки.
+- **Auth: JWT access + refresh rather than Auth.js.** The backend is a separate service, and the collab gateway has to
+  authenticate users itself during the WebSocket handshake; JWT gives that without a shared session store. Access
+  tokens live 15 minutes, refresh tokens 30 days and rotate on every use; reusing an old refresh token revokes its
+  whole family. In the browser both are httpOnly cookies. Tokens are signed with **EdDSA (Ed25519)** by the API only;
+  every other process, including the Next.js middleware, verifies them with the public key, so nothing outside the
+  API can mint a token.
+- **Search: Postgres full-text rather than Meilisearch.** Enough for thousands of pages per workspace, with no extra
+  service; permissions are applied in the same request, so a hidden page cannot be found.
+- **ORM: Prisma.** Typed client and migrations; raw SQL through `$queryRaw` where needed (`tsvector`, trigram
+  operators, recursive queries over the page tree, advisory locks).
+- **Editor: TipTap + Yjs.** Blocks: paragraph, headings H1–H3, bullet list, checklist, code, image. Undo/redo (buttons,
+  `Ctrl/Cmd+Z`, `Ctrl/Cmd+Shift+Z`) uses the Yjs UndoManager: only your own edits are undone, other people's stay.
 
-### Як оновлюється публічна сторінка
+## Next.js: server and client
 
-Після збереження опублікованого документа бекенд кладе в чергу BullMQ задачу ревалідації з затримкою 5 секунд. Поки задача чекає, нові правки нової не створюють, тож під час безперервного редагування сторінка ревалідується не частіше ніж раз на 5 секунд і відстає від редактора щонайбільше на стільки ж (плюс ~2 с до запису правок у БД). Воркер робить `POST /api/revalidate` на фронтенд із секретом, і той викликає `revalidateTag`. Наступний відвідувач отримує свіжу сторінку. Редагування від цього не гальмує, бо все відбувається у фоні. Publish, unpublish, видалення сторінки й видалення всього воркспейсу ревалідуються одразу.
+Everything that only displays data is a Server Component. A Client Component appears only where browser state is
+needed: the socket, the editor, drag & drop.
 
-API теж кешує публічну сторінку в Redis, і цей кеш версіонований: ключ містить лічильник, який збільшується після кожної зміни й ще раз у воркері перед `revalidateTag`. Повільний запит, що прочитав старий вміст до правки, запише його під уже мертвий ключ. Від цього не захищений рендер Next, що почався до запису, а закінчився вже після ревалідації: він може покласти в кеш Next старий вміст. Тому кожна негайна ревалідація (publish, unpublish, видалення) отримує ще одну, повторну, через 5 секунд, яка прибирає такий запізнілий кеш.
+- **Public page `/p/[slug]`** is purely server-rendered, without client JS for the content. Data is cached with
+  `'use cache'` and a page tag (ISR). Meta tags (title, description, Open Graph) come from the content; the page reads
+  fine with JavaScript disabled. An unknown slug returns a real **HTTP 404** (see below).
+- **Workspace dashboard, workspace list, billing, search, trash** are Server Components with streaming: each
+  independent data block has its own `<Suspense>` with a skeleton.
+- **Editor, page tree, comments, versions, sharing** are Client Components. The editor keeps the WebSocket, shows
+  presence and other people's carets, and has offline and "restoring version" indicators.
+- **Server Actions** handle regular forms: sign-in and sign-up, creating a workspace, invitations, roles, payment.
+  Document text never goes through Server Actions, only through the CRDT socket.
+- **Edge middleware** (`src/middleware.ts`) separates public and private routes. It verifies the JWT on the edge with
+  the public key (`jose`, Ed25519), sends unauthenticated users to `/login`, refreshes a token that is about to expire
+  and sets a correlation id. Next 16 deprecates `middleware.ts` in favour of `proxy.ts`, but `proxy.ts` runs only on
+  Node, and the edge runtime is what we need here.
+- **BFF.** Client components call `/api/proxy/*`, which adds the token from the cookie, so the access token never
+  reaches JS or the page HTML. A WebSocket cannot carry an httpOnly cookie to another port, so before each connection
+  the client fetches a ticket from `/api/auth/collab-ticket?documentId=…`: Next calls `POST /auth/collab-ticket` on
+  behalf of the user, and the API signs a JWT with `typ: collab`, the document id and the session end. The ticket
+  lives 60 seconds, is good only for the handshake of its own document, and the REST guard and the middleware reject
+  it because they expect `typ: access`. Tickets are single-use: each has its own `jti`, which the gateway records in
+  the main Redis on the first handshake (`SET NX` for the remaining ticket lifetime plus 5 seconds of clock skew), so
+  a replay gets 401 before any limit or database query. The key lives in the `noeviction` Redis, not in the cache,
+  because an evicted key would allow a replay. An open socket lives until the end of the session: the gateway closes
+  it with code 4001 when the access token the ticket was issued from expires, and the client reconnects with a new
+  ticket. The proxy rejects paths with `.` and `..`, so URL normalisation cannot reach the forbidden `auth` and
+  `billing` routes.
+- **Types.** Server/client contracts are in `src/lib/api/contracts.ts`, without `any`.
+- **Errors** are handled in one place: `lib/api/errors.ts` maps backend codes to readable messages, and the CRDT
+  connection state lives in `editor/collab-status.ts`. Every key screen has loading, empty and error states.
+- **React StrictMode.** `useCollabSession` creates the `Y.Doc` and the provider inside its effect (StrictMode runs
+  effects twice) and returns `connection: null` until then; `DocumentView` renders the editor only with a live pair.
 
-## Права доступу
+### HTTP 404 for unknown public pages
 
-Ролі у воркспейсі: Owner і Admin керують усім, Editor редагує, Viewer тільки читає. Admin може запрошувати й призначати лише Editor і Viewer; нового Admin запрошує чи призначає тільки Owner. Окрему сторінку можна пошарити конкретній людині (перегляд, коментування, редагування) або посиланням на перегляд чи редагування, з терміном дії або без. Підсумковий доступ — найвищий із трьох джерел: роль, персональний шеринг, посилання.
+With Cache Components, the first request for an uncached slug streams the prerendered fallback shell, so the 200
+status is already sent when the page calls `notFound()`. The middleware therefore asks the API first
+(`HEAD /api/v1/public/pages/:slug` with `x-internal-secret`) and rewrites to `/_not-found` with status 404 when the page
+does not exist. Existing pages are remembered in the middleware for 5 seconds (at most 1000 entries); missing ones are
+never cached; if the API does not answer within 1.5 s the request is rendered normally.
 
-Якщо доступу немає зовсім, API відповідає 404, щоб навіть не підтвердити, що документ існує. Якщо доступ є, але недостатній (наприклад, Viewer намагається редагувати), відповідь 403. Ту саму логіку використовує collab-шлюз: від Viewer він просто не приймає зміни, навіть якщо їх надіслати в сокет вручну. Якщо права змінились посеред сесії, шлюз перепідключає людину з новими правами. Для посилання з терміном дії шлюз ставить таймер на `expiresAt`: щойно посилання спливає, сокет закривається з кодом 4403, а повторне підключення відхиляється.
+### How a public page is updated
 
-## Узгодженість даних
+After an edit of a published page is projected, the backend enqueues a revalidation job with a 5-second delay. While
+it waits, further edits do not create new jobs, so during continuous editing the page is revalidated at most every 5
+seconds and lags the editor by at most that (plus the flush and projection debounce, about 4 s). The worker calls
+`POST /api/revalidate` on the frontend with `FRONTEND_REVALIDATE_SECRET`, which calls `revalidateTag`; the next visitor
+gets the fresh page. Editing is never slowed down because all of this runs in the background. Publish, unpublish,
+deleting a page and deleting a workspace revalidate immediately.
 
-Сильна консистентність там, де помилка коштує грошей або безпеки:
+The API also caches the public page in Redis, and that cache is versioned: the key contains a counter that is bumped
+after every change and once more in the worker before `revalidateTag`. A slow request that read old content before
+the edit writes it under a dead key. This does not protect a Next render that started before the write and finished
+after the revalidation, so every immediate revalidation gets a follow-up one 5 seconds later that removes such a late
+cache entry.
 
-- **права доступу** — звичайні транзакції Postgres, нові права діють одразу;
-- **ліміти тарифу** — перевірка й створення в одній транзакції з `SELECT … FOR UPDATE`, тож два паралельні запити не проскочать ліміт. Відновлення з кошика повертає лише сторінки, видалені разом із коренем тим самим видаленням, і саме їх рахує в ліміт; підсторінки, викинуті в кошик раніше окремо, там і лишаються. Незавершені завантаження файлів резервують місце, поки не спливуть. Файли сторінок у кошику теж займають квоту сховища: сторінку можна повернути, тому `storage-cleanup` вважає, що вона досі на них посилається;
-- **білінг** — план змінює тільки обробник webhook, у транзакції разом із записом платежу.
+## Access control
 
-Eventual consistency там, де кілька секунд затримки нікому не шкодять, а синхронна робота гальмувала б редагування:
+Workspace roles: Owner and Admin manage everything, Editor edits, Viewer only reads. An Admin can invite and assign
+only Editors and Viewers; only the Owner invites or appoints an Admin.
 
-- **пошуковий індекс** — оновлюється черговою задачею через 10 секунд після першої збереженої правки; правки, що приходять за цей час, окремих задач не створюють, а задача читає вже найсвіжіший текст. Ключ дедуплікації звільняється за пів секунди до запуску задачі, тож правка, що прийшла на самій межі, створює нову задачу, а не губиться. Так безперервне редагування дає одну переіндексацію на 10 секунд, а не на кожен запис. Навіть якщо індекс трохи відстав, права перевіряються в момент пошуку, тому зайвого він не покаже;
-- **публічні сторінки (ISR)** — свіжі через кілька секунд після правки;
-- **сам документ** — CRDT: усі копії гарантовано сходяться до одного стану, незалежно від порядку й кількості доставок.
+Per page:
 
-## База даних та індекси
+- **Shares** give a specific person view, comment or edit access; **share links** give view or edit access, with or
+  without an expiry.
+- **Restrictions** (`documents.member_access`: `NONE`, `VIEW`, `COMMENT`) cap what workspace members get from their
+  role, which makes a page private or read-only for the workspace. Only the Owner and Admins can set them
+  (`PUT /documents/:id/member-access`, "Workspace access" in the share panel), and they are never restricted
+  themselves.
+- **Inheritance.** Along the chain of ancestors the strictest restriction wins, so a subpage is never more open to
+  members than its parent. Shares and share links apply to the page and every page below it, and the highest level
+  wins. A share therefore opens a private page (and its subpages) to the person it names.
+- The effective level is the highest of: the capped role level, the inherited share and the link. An Editor capped
+  below edit on a page cannot share, move or delete it there. Only the Owner and Admins can move a page to a place
+  where its members' access becomes more open.
 
-Postgres, схема в `backend/prisma/schema.prisma`, чотири міграції: початкова схема, хеш проєкції документа, налаштування autovacuum для таблиць, які найчастіше змінюються, і час останньої перевірки посилань на файл (`attachments.reference_checked_at` з індексом `(status, reference_checked_at)`). Індекси підібрані під перевірку прав і під запити, що виконуються найчастіше:
+`DocumentAccessService` is the single resolver used by every entry point. A single page is resolved with one recursive
+query over its ancestors (REST, the WebSocket, mentions); a whole workspace in one pass over its tree (tree, trash,
+search). The tree hides pages a member cannot view and attaches visible subpages to their nearest visible ancestor, so
+titles of hidden pages never leak. `GET /documents/:id/mention-candidates` offers only people who can view the page.
 
-- **права:** `workspace_members` має первинний ключ `(workspace_id, user_id)` і індекс за `user_id`; `document_shares` — унікальний `(document_id, user_id)` і індекс за `user_id`; посилання на сторінку шукаються за хешем токена (unique) і за `document_id`;
-- **дерево й кошик:** `documents (workspace_id, parent_id, position)` і `documents (workspace_id, deleted_at)`;
-- **пошук:** GIN за `search_vector` і індекс за `workspace_id` у `document_search_index`;
-- **CRDT:** `document_updates` має унікальний `(document_id, update_hash)` (ідемпотентність) і `(document_id, id)` для читання журналу; знімки — `(document_id, created_at DESC)`;
-- **інваріанти на рівні БД:** частковий unique «один Owner на воркспейс» і «одне активне запрошення на email у воркспейсі»; частковий індекс непрочитаних сповіщень;
-- **білінг:** унікальні `external_event_id` подій webhook і `external_payment_id` платежів — на них тримається ідемпотентність.
-- **autovacuum:** у `document_updates` рядки постійно вставляються й масово видаляються компакцією, а рядок у `documents` переписується при кожному записі правок. При стандартному порозі (20% таблиці) «мертві» рядки накопичувались би, і завантаження документа сповільнювалось би. Тому для `document_updates` поріг 1%, для `documents` — 5% і `fillfactor = 90`, щоб оновлення рядка вміщалось у ту саму сторінку (HOT-update) без перебудови індексів.
-- **налаштування сервера:** у compose Postgres стартує з `shared_buffers`, `effective_cache_size`, `work_mem` (змінні `POSTGRES_*` у `.env`), `random_page_cost = 1.1` під SSD, стиснення WAL і `pg_stat_statements`. Розширення створює міграція, тож найдорожчі запити видно в `SELECT * FROM pg_stat_statements ORDER BY total_exec_time DESC`.
+With no access at all the API answers 404, so it does not even confirm the document exists; with insufficient access
+(a Viewer trying to edit) the answer is 403. The collab gateway uses the same logic and simply ignores updates from
+read-only connections, even if they are sent to the socket by hand. When access changes during a session (role,
+share, link, restriction, or moving the page under another parent), the gateway re-checks the open sockets of the
+whole affected subtree and reconnects people with their new rights. For a link with an expiry the gateway sets a timer
+on `expiresAt`: when it fires the socket is closed with 4403, and reconnecting is refused.
 
-## Як зберігається документ (CRDT)
+## Consistency
 
-1. Поки документ відкритий, шлюз тримає Y.Doc у пам'яті й збирає зміни. Раз на 2 секунди (і не рідше ніж раз на 10, якщо правки не припиняються) він зливає їх в одне оновлення й пише в таблицю `document_updates`. У тій самій транзакції оновлюються заголовок, текст для пошуку й блоки для публічної сторінки. Разом із проєкцією зберігається її sha256 (`content_hash`). Якщо нова проєкція має той самий хеш і заголовок (наприклад, символ набрали й одразу стерли), рядок документа не переписується, `content_version` не росте, а задачі індексації й ревалідації не ставляться. Саме оновлення в журнал при цьому все одно пишеться. Проєкцію пише лише цей запис, тому хеш завжди відповідає тексту в рядку.
-2. Кожне оновлення має sha256-хеш з унікальним індексом, тож та сама зміна, доставлена двічі, записується один раз.
-3. Запис іде в транзакції під `SELECT … FOR UPDATE` на рядку документа, і в ній же проєкція (заголовок, текст, блоки) перераховується з журналу в БД, а не з пам'яті інстансу. Тож інстанс шлюзу, до якого ще не дійшли чужі правки, не перезапише свіжу проєкцію старою. Якщо проєкцію витягти не вдалося, оновлення все одно зберігається, а лишається попередня проєкція; обхід вкладених списків обмежений 16 рівнями.
-   Коли накопичується 200 записів, вони разом зі старим станом зливаються в один бінарний стан у `document_states`, а журнал очищається. Так історія оновлень не росте безкінечно. Компакція тримає той самий `FOR UPDATE`, а вставка в `document_updates` через зовнішній ключ бере на рядок документа `FOR KEY SHARE`. Ці блокування конфліктують, тож запис, що прийшов посеред компакції, чекає її кінця і не зникне під час очищення журналу.
-4. Холодний старт: шлюз читає стан і хвіст журналу в одній транзакції REPEATABLE READ. Це один знімок БД, тож компакція посередині не загубить частину змін. Якщо документ уже відкритий на іншому інстансі шлюзу, новий інстанс розсилає свій state vector і отримує все, чого ще немає в БД.
-5. Раз на 10 хвилин активного редагування робиться автоматичний знімок, плюс ручні знімки й резервна копія перед кожним відновленням. Кожен вид обмежений окремо: на сторінку зберігаються останні 50 автоматичних, 30 ручних і 20 резервних копій, разом не більше 100, і історія показує їх усі. Окремі межі потрібні, щоб часті автознімки не витісняли версії, збережені вручну. Ручне збереження, коли з попередньої ручної версії видимий вміст не змінився (той самий `content_version`), повертає її, а не пише ще одну копію. Збереження й відновлення версій обмежені 10 запитами на хвилину на користувача. Раніше ручні знімки й резервні копії не видалялися взагалі, а кожен такий запит пише повний стан документа (до 16 МБ), тож будь-хто з правом редагування, зокрема за посиланням, міг циклом запитів роздувати БД без меж. Відновлення версії застосовується як нова зміна поверх поточної, тож у інших учасників воно приходить як звичайна правка і нічого не губиться.
-6. Якщо запис у БД не вдався, зміни лишаються в пам'яті й записуються повторно. Кімната без учасників не закривається, поки в ній є незбережені зміни. При зупинці сервера запис повторюється кілька разів, а якщо БД так і не відповіла, це видно в лозі `collab.unsaved_updates_on_close`. Одночасно в БД пишуть не більше кімнат, ніж половина пулу з'єднань (`DATABASE_POOL_SIZE`, за замовчуванням 10, тобто 5 записів), решта чекає в черзі всередині процесу. Друга половина пулу лишається для підключень і перевірок доступу. Транзакція запису чекає на з'єднання до 10 секунд замість стандартних для Prisma двох.
-7. Перед ручним знімком і відновленням версії API просить усі інстанси шлюзу записати незбережені правки. Якщо хтось із них не зміг записати їх у БД, операція повертає 503, а не створює версію без останніх змін. Відновлення пише зміну напряму в БД (проєкція рахується там само, з журналу) і розсилає її живим сесіям.
+Strong consistency where a mistake costs money or security:
 
-## Складні ситуації
+- **permissions**: plain Postgres transactions; new rights apply immediately, including in open sockets;
+- **plan limits**: check and create in one transaction with `SELECT … FOR UPDATE`, so two parallel requests cannot
+  exceed a limit. Restoring from the trash brings back only the pages deleted together with the root and counts
+  exactly those against the limit. Unfinished uploads reserve space until they expire. Files of trashed pages still
+  count against storage, because the page can be restored;
+- **billing**: only the webhook handler changes the plan, in one transaction with the payment record.
 
-- **Двоє пишуть в один абзац одночасно.** Yjs зливає обидві вставки. Тут знайшлась вада в `@tiptap/y-tiptap`: через наш атрибут `blockId` каретка після чужої правки стрибала назад, і текст виходив задом наперед. Це виправляє плагін `editor/stable-selection.ts`.
-- **Документ видаляють, поки його редагують.** Шлюз дописує незбережені зміни й закриває сокети з кодом 4410, а редактор показує, що сторінку видалено. Її можна повернути з кошика.
-- **Публікація з незбереженими змінами.** Фронтенд не дає публікувати, поки сокет офлайн або локальні зміни ще не відправлені. API перед публікацією просить усі інстанси шлюзу, де відкрита сторінка, записати зміни. Правка, що ще була в дорозі, збережеться наступним записом, а він сам запускає ревалідацію, тож публічна сторінка отримає її за кілька секунд.
-- **Повторна публікація.** Два одночасні publish повертають ту саму адресу, а не помилку.
-- **Та сама CRDT-зміна приходить двічі.** Yjs її ігнорує, а в БД вона не продублюється завдяки хешу.
-- **Той самий webhook приходить двічі.** Подія має унікальний `external_event_id`: повтор лише збільшує лічильник доставок, а платіж і зміна плану відбуваються рівно раз. Повтор пишеться в лог.
-- **Дві оплати однієї checkout-сесії** (подвійний клік «Pay» дає дві різні події). Обробник спершу атомарно переводить сесію в `COMPLETED`, і друга подія не створює другого платежу й не змінює план повторно, а лише пишеться в лог `billing.checkout_already_completed`.
-- **Кілька вкладок одночасно оновлюють токен.** Перший запит ротує токен, інші протягом 10 секунд отримують сусідній токен тієї ж родини, а не помилку. Logout відкликає всю родину refresh-токенів. Уже виданий access-токен лишається дійсним до кінця своїх 15 хвилин: це звичайна ціна stateless JWT. Відкритий з ним сокет живе не довше за токен.
+Eventual consistency where a few seconds of delay harm nobody and synchronous work would slow down editing:
 
-## Коментарі та згадки
+- **document projection** (title, text, blocks): a debounced job 2 seconds after the last flush (immediately after
+  publish and restore). The editor itself never waits for it;
+- **search index**: a job 10 seconds after the first projected change; edits in that window create no extra jobs and
+  the job reads the newest text. The deduplication key is released half a second before the job starts, so an edit on
+  the boundary creates a new job instead of being lost. Permissions are checked at search time, so a lagging index
+  never shows anything it should not;
+- **public pages (ISR)**: fresh a few seconds after an edit;
+- **the document itself**: a CRDT, all copies converge to one state regardless of delivery order and duplicates.
 
-Коментар прив'язаний до блоку, під яким стоїть курсор, і відкриває thread: відповіді, resolve і reopen. Згадка робиться прямо в тексті: `@` відкриває список людей, які мають доступ до сторінки (стрілки, `Enter`/`Tab`, `Esc`). Із тексту беруться тільки ті `@Ім'я`, що в ньому лишились, а бекенд ще раз перевіряє, що кожна згадана людина бачить документ. Сповіщення створює воркер черги `notifications` з ключем дедуплікації, тож повтор задачі не дублює його. Перед створенням воркер ще раз перевіряє доступ усіх адресатів разом, трьома запитами незалежно від їхньої кількості: про відповідь у треді чи згадку не дізнається людина, яку вже прибрали з воркспейсу або в якої забрали шеринг. В інбоксі назва документа береться поточна, а не та, що була в момент згадки, але тільки поки людина має доступ до сторінки. Після втрати доступу лишається назва з моменту сповіщення, тож перейменування чужої сторінки через інбокс не видно.
+## Database and indexes
 
-## Білінг
+Postgres, schema in `backend/prisma/schema.prisma`, migrations in `backend/prisma/migrations`. Indexes match the
+permission checks and the most frequent queries:
 
-Три плани: Free, Pro і Team, з лімітами на учасників, сторінки й сховище. Оплата імітує Stripe: створюється checkout session, на сторінці оплати натискаєш «Pay», мок-провайдер надсилає підписаний HMAC webhook, воркер обробляє його через чергу. У не-production є кнопка «Redeliver», щоб перевірити ідемпотентність руками. Якщо ліміт перевищено, створити сторінку чи запросити людину не вийде: користувач бачить пояснення й пропозицію оновити план, а не помилку 500. Перейти на менший план (TEAM → PRO або скасувати підписку до Free) можна, лише коли поточні учасники, сторінки й файли вміщаються в його ліміти; інакше API відповідає 409 `PLAN_DOWNGRADE_BLOCKED` і пише, що саме треба зменшити. Ця перевірка відбувається в момент створення checkout чи запиту на скасування. Webhook застосовує план без повторної перевірки, бо оплата вже відбулась і відмовити в ній не можна. Якщо за цей час воркспейс виріс, надлишок лишається, але створювати нові сторінки, учасників і файли понад ліміт нового плану вже не вийде. Люди, яким пошарили окрему сторінку, у ліміт учасників не входять: це гості сторінки, а не учасники воркспейсу.
+- **permissions:** `workspace_members` has the primary key `(workspace_id, user_id)` and an index on `user_id`;
+  `document_shares` has a unique `(document_id, user_id)` and an index on `user_id`; share links are looked up by
+  token hash (unique) and by `document_id`;
+- **tree and trash:** `documents (workspace_id, parent_id, position)` and `documents (workspace_id, deleted_at)`;
+  ancestor chains walk the primary key;
+- **search:** GIN on `search_vector`, trigram GIN (`gin_trgm_ops`) on `search_text`, and an index on `workspace_id` in
+  `document_search_index`;
+- **CRDT:** `document_updates` has a unique `(document_id, update_hash)` (idempotency) and `(document_id, id)` for
+  reading the log; snapshots `(document_id, created_at DESC)`;
+- **invariants in the database:** partial unique "one Owner per workspace" and "one active invitation per email per
+  workspace"; a partial index of unread notifications;
+- **billing:** unique `external_event_id` of webhook events and `external_payment_id` of payments carry idempotency;
+- **autovacuum:** `document_updates` gets constant inserts and bulk deletes by compaction, and `documents` rows are
+  rewritten by projections. With the default threshold (20% of the table) dead rows would pile up and slow down
+  document loads, so the threshold is 1% for `document_updates` and 5% for `documents`, with `fillfactor = 90` so a row
+  update fits on the same page (HOT update) without touching indexes;
+- **server settings:** in compose Postgres starts with `shared_buffers`, `effective_cache_size`, `work_mem`
+  (`POSTGRES_*` in `.env`), `random_page_cost = 1.1` for SSDs, WAL compression and `pg_stat_statements`; the most
+  expensive queries are visible with `SELECT * FROM pg_stat_statements ORDER BY total_exec_time DESC`.
 
-Подія `subscription.deleted` застосовується, лише якщо її id збігається з поточною підпискою воркспейсу. Запізніла подія про стару підписку не понизить нову до Free.
+## How a document is stored (CRDT)
 
-Сховище рахується за фактом: `storage_used_bytes` збільшується при підтвердженні завантаження. Браузер вантажить файл у тимчасовий ключ `uploads/…`; при підтвердженні сервер перевіряє розмір, тип і сигнатуру й копіює саме перевірену версію (за ETag) у постійний ключ. Повторне використання presigned URL після підтвердження вже нічого не підмінить, а такі осиротілі об'єкти під `uploads/` прибирає `storage-cleanup`. Публічна сторінка віддає лише картинки, які є в її опублікованому вмісті. Перевірка йде по вже санітизованих блоках із кешу публічної сторінки в Redis, тож запит картинки не тягне з БД вміст документа: читаються лише ключ і ім'я файлу. Фонова задача `storage-cleanup` (BullMQ, раз на 15 хвилин) видаляє незавершені завантаження, старші за 15 хвилин, а також файли, на які понад добу не посилається жодна сторінка воркспейсу і жодна версія їхнього документа. Посилання перевіряються поступово: за запуск задача бере не більше 2000 файлів, які найдовше не перевірялись, а файл, на який посилання знайшлося, позначається й перевіряється знову не раніше ніж через добу. Вміст сторінок воркспейсу читається один раз на запуск, а не на кожні 200 файлів. Раніше кожен запуск заново перевіряв усі файли, старші за добу: на кожні 200 файлів сканував вміст усіх сторінок їхніх воркспейсів, а для картинок, що лишились тільки в історії версій, щоразу декодував усі знімки документа. Ця робота росла з кількістю файлів і повторювалась кожні 15 хвилин, навіть коли нічого не змінилось. Тепер вона обмежена на запуск і не залежить від того, скільки файлів уже лежить у сховищі. Ціна: файл, який перестав бути потрібним, звільняє місце не одразу, а протягом доби після попередньої перевірки. Видалення запису й зменшення лічильника йдуть у транзакції з блокуванням плану, після неї файл видаляється з MinIO. Видалення воркспейсу прибирає всі його файли з MinIO.
+1. While a document is open, the gateway keeps the Y.Doc in memory and collects changes. Every 2 seconds (and at
+   least every 10 seconds under continuous typing) it merges them into one update and **appends** it to
+   `document_updates` together with its author. That single `INSERT … ON CONFLICT DO NOTHING` is the whole write path:
+   no row lock and no read of the document state, so concurrent flushes never wait for each other.
+2. Every update has a SHA-256 hash with a unique index, so the same change delivered twice is stored once.
+3. A debounced `document-projection` job rebuilds the title, the search text and the blocks for the public page from
+   the database log (not from an instance's memory, so a lagging gateway instance cannot overwrite a newer projection
+   with an older one). Its SHA-256 (`content_hash`) is stored with it; when the new projection has the same hash and
+   title (a character typed and deleted), nothing is written, `content_version` does not grow and no indexing or
+   revalidation job is queued. If the projection cannot be extracted, the previous one stays; nested lists are walked
+   at most 16 levels deep.
+4. When the log reaches 200 rows, the projection job schedules a `document-compaction` job that merges them with the
+   old state into one binary state in `document_states` and deletes exactly the rows it merged. Projection and
+   compaction of one document take the same transaction-scoped advisory lock, so they never interleave. Because
+   appends take no lock, update ids may commit out of order; the log is never treated as "complete up to id N", and a
+   row committed late simply stays in the log for the next load.
+5. Cold start: the gateway reads the state and the tail of the log in one REPEATABLE READ transaction, one database
+   snapshot, so a concurrent compaction cannot lose part of the changes. If the document is already open on another
+   gateway instance, the new instance broadcasts its state vector and receives everything not yet in the database.
+6. If an append fails, the changes stay in memory and are retried. A room without participants is not closed while it
+   has unsaved changes. On shutdown the flush is retried a few times; if the database never answers, it shows up in the
+   `collab.unsaved_updates_on_close` log. At most half of the connection pool (`DATABASE_POOL_SIZE`, default 10, so 5)
+   is used for flushes at the same time; the rest wait in an in-process queue, and the other half of the pool stays
+   for connections and access checks. A CRDT transaction waits up to 10 seconds for a connection instead of Prisma's
+   default 2.
 
-## Безпека
+## Version history and restore
 
-- **XSS.** Вміст блоків санітизується на сервері перед проєкцією: допустимі тільки відомі типи блоків і марки, посилання тільки `http`, `https` і `mailto`, невидимі символи вирізаються. Публічна сторінка рендериться з дерева блоків без `dangerouslySetInnerHTML`.
-- **Валідація.** DTO з class-validator на кожному ендпоінті плюс валідація форм на фронтенді (HTML-атрибути й перевірки в Server Actions).
-- **IDOR.** Кожен запит до документа проходить перевірку прав; чужий ID дає 404.
-- **Редірект після входу.** `?next=` приймається лише як шлях на тому самому сайті: значення з керуючими символами чи `\` відкидається, решта розбирається як URL і має лишитися на тому самому origin. Раніше перевірка дивилась лише на початок рядка, а браузер вирізає з URL табуляцію й переноси, тож `/login?next=/%09/evil.example` після входу вела на чужий сайт.
-- **Шляхи до API з Server Actions і завантажувачів.** ID з аргументів Server Action чи параметрів роуту підставляються в шлях лише через `apiPath`, який пропускає тільки `[A-Za-z0-9_-]`. Аргументи Server Action надсилає браузер, тож без перевірки `../..` у них дав би запит до будь-якого ендпоінта API від імені користувача в обхід переліку дозволених шляхів BFF. Серверний клієнт API додатково відхиляє сегменти `.`, `..` і закодовані `/`, `\`, `.`.
-- **Колаб-шлюз проти зловмисного клієнта.** Будь-хто з правом редагування, зокрема за посиланням, раніше міг слати повідомлення до 5 МБ без обмеження частоти й роздувати документ без меж, а awareness із довільними полями розсилався всім у кімнаті. Тепер на з'єднання діють два token bucket: 50 повідомлень на секунду (запас 300) і 256 КБ на секунду (запас 8 МБ, щоб пройшла синхронізація офлайн-правок). Перевищення закриває сокет з кодом 4529, клієнт перепідключається. Документ обмежений 16 МБ стану Yjs: шлюз рахує приблизний розмір, точно перераховує його лише біля межі, і правку, що вивела б документ за ліміт, не застосовує та закриває сокет з кодом 4413 (клієнт показує «Page too large»). Стан awareness обмежений 4 КБ і містить тільки `user` (ім'я підставляє сервер) і `cursor`. Повідомлення, які клієнт надсилає ще до того, як кімната завантажилась із БД, теж обмежені тим самим запасом (300 повідомлень або 8 МБ), а не накопичуються в пам'яті без меж. Клієнт, який не читає сокет, не роздуває пам'ять шлюзу: коли в черзі на відправку на нього набирається понад 32 МБ (удвічі більше за максимальний документ, тож початкова синхронізація проходить), шлюз розриває з'єднання, і клієнт підключається заново з повною синхронізацією.
-- **Handshake шлюзу.** Спершу перевіряється квиток: це лише HMAC, без БД. Тому запити з підробленим або простроченим квитком отримують 401 і не витрачають спільний ліміт handshake (200 на секунду). Раніше ліміт знімався до перевірки, і будь-хто без акаунта міг сміттєвими handshake вичерпати його, і справжні користувачі отримували 503. Далі діють ліміти на користувача: 2 handshake на секунду (запас 20) і не більше 50 відкритих сокетів на один інстанс. Понад них приходить 429 з `Retry-After`, тож один акаунт, що перепідключається в циклі, не забирає спільний ліміт в інших. Лише після цього йдуть запити в БД (доступ і профіль).
-- **Rate limit.** Ліміти в Redis. IP за Next напевно не відомий: Next зберігає `x-forwarded-for`, який надіслав сам клієнт. Тому ліміти, що мають щось захищати, на IP не спираються:
-  - логін — рахуються лише невдалі спроби: 5 за 15 хвилин на акаунт (email); вдалий вхід скидає лічильник. Компроміс: чужа людина може на 15 хвилин заблокувати вхід у конкретний акаунт, зате перебір пароля не обходиться ні ротацією заголовка, ні багатьма IP. Спільного жорсткого ліміту на всіх немає навмисно: його один анонімний клієнт міг би вичерпати й закрити вхід усім. Сплеск невдач (300 за хвилину) лише пише в лог `auth.login_failure_spike` для алерту;
-  - реєстрація — 10 на хвилину на IP. Це захист від випадкового шквалу, а не від цілеспрямованої атаки: IP тут той, що назвав клієнт. Надійно обмежити реєстрацію можна лише з довіреним проксі перед Next або капчею, і це в списку «зробив би інакше»;
-  - оновлення токена — 30 на хвилину на конкретний refresh-токен;
-  - пошук — 60 на хвилину на користувача: це найдорожчий для Postgres ендпоінт, а людина стільки запитів не робить;
-  - збереження й відновлення версій — по 10 на хвилину на користувача: кожен такий запит пише в БД повний стан документа;
-  - створення посилань — 10 на хвилину на користувача; видача доступу за email — 30 на хвилину на користувача, тож перебирати, які email зареєстровані, довго; решта запитів із токеном — 300 на хвилину на користувача. Анонімні запити рахуються за IP: це лише захист від випадкового шквалу;
-  - публічні сторінки й картинки — Next запитує їх у API від свого імені, з однієї адреси, тож спільний ліміт за IP обмежив би всіх відвідувачів разом. Тому для цих ендпоінтів (`@UnthrottledForInternalCaller`) ліміт не застосовується, якщо запит несе заголовок `x-internal-secret` зі спільним секретом Next і API (`FRONTEND_REVALIDATE_SECRET`). Прямі анонімні запити до API без секрету обмежені, як і раніше. Навантаження на ці ендпоінти й так гасить кеш: ISR у Next і версіонований кеш у Redis.
-- **Логи.** Заголовки `authorization`, `cookie` і `x-share-token` вирізаються з логів запитів.
-- **Порти в Docker.** Назовні опубліковані лише ті порти, до яких ходить браузер: Next, collab-шлюз і S3-порт MinIO (для presigned URL). Postgres, Redis (він без пароля), API і консоль MinIO слухають тільки `127.0.0.1` хоста (`INTERNAL_BIND_ADDRESS`), тож із локальної мережі чи з інтернету на staging до них не дістатися, а локальні тести й Swagger працюють як раніше. Раніше вони були на всіх інтерфейсах: Redis без пароля в такій конфігурації дає будь-кому в мережі читати й змінювати черги, кеш і ліміти.
-- **Секрети на staging і production.** Бекенд не стартує, якщо `JWT_ACCESS_SECRET`, `JWT_REFRESH_SECRET`, `FRONTEND_REVALIDATE_SECRET`, `BILLING_WEBHOOK_SECRET`, `S3_SECRET_KEY` чи `METRICS_TOKEN` лишились зі значеннями з `.env.example` (`dev-…`, `change-me`, `minioadmin`) чи з плейсхолдерами `<…>` з `.env.staging.example`, або якщо `JWT_ACCESS_SECRET` повторно використаний як секрет ревалідації чи webhook. Інакше `.env`, скопійований із прикладу, дав би будь-кому підробляти JWT і квитки шлюзу (бо секрет є в репозиторії) і слати підписані webhook білінгу. У development і тестах значення з прикладу працюють, як і раніше.
-- **Хеш пароля.** `password_hash` читається з БД лише під час входу. Списки учасників і доступів, пошук людини за email при шерингу, реєстрація, оновлення токена й профіль вибирають тільки `id`, `email`, `name` і `avatarUrl` (`publicUserSelect`). Раніше ці запити брали весь рядок `users`; клієнту хеш не потрапляв, бо DTO збирається поле за полем, але одна необережна зміна мапера (наприклад, `...user`) віддала б його у відповідь.
-- **Інше.** Паролі в argon2, helmet, CORS за списком, presigned URL для файлів із перевіркою розміру й типу: після завантаження сервер читає перші байти файлу й звіряє сигнатуру із заявленим типом (PNG, JPEG, GIF, WebP). Ім'я в курсорі співавтора бере сервер із профілю, колір приймається лише як `#rrggbb`, і з'єднання не може підмінити курсори інших клієнтів. Next віддає `X-Frame-Options: DENY`, CSP з `frame-ancestors 'none'`, `object-src 'none'`, `nosniff`, `Referrer-Policy` і `Permissions-Policy`. Swagger на staging вимкнений. Реєстрація відповідає 409 на зайнятий email: без підтвердження пошти цього не приховати, бо наступним кроком людина все одно спробує увійти.
+- An automatic snapshot is taken every 10 minutes of active editing, plus manual snapshots and a backup before every
+  restore. Each kind is capped separately: the latest 50 automatic, 30 manual and 20 backups per page, at most 100 in
+  total, and the history shows all of them. Saving a manual version when the visible content has not changed since the
+  previous manual one (same `content_version`) returns that version instead of writing another copy. Saving and
+  restoring versions are limited to 10 requests per minute per user.
+- Snapshots are stored **compressed with zstd** (Node's built-in `zlib.zstdCompress`, level 6;
+  `document_snapshots.state_encoding` is `RAW` for older rows and `ZSTD` for new ones). Snapshots keep the full Yjs
+  state; `gc: false` with `Y.snapshot` is deliberately not used because it would make the document history grow
+  without bound.
+- Before a manual snapshot or a restore the API asks every gateway instance to flush unsaved edits. If any of them
+  fails to write to the database, the operation returns 503 instead of creating a version without the latest edits.
+- **Restore locks editing.** A per-document Redis lock (30 s TTL) makes a second concurrent restore get 409. A
+  `flush-request` with `reason: 'restore'` makes every gateway close the page's sockets with code 4503 and persist
+  pending edits; new connections are refused with 4503 while the lock is held. The restore is applied as a regular CRDT
+  update on top of the current state (with a backup snapshot first), broadcast to live sessions, and then
+  `restore-finished` releases the gateways. Clients show "Restoring version…", keep the editor read-only and reconnect
+  on their own (4503 is outside the fatal 4400–4499 range); the first sync brings the restored content, and edits that
+  were still in flight are merged on top instead of being dropped. One edge case remains: a keystroke already in
+  flight inside a paragraph that the restore removes is merged into the removed paragraph and is therefore not visible.
 
-## Логи, метрики, кеш
+## Search
 
-- Логи — JSON (pino) з `correlationId`, що проходить від edge middleware через API до черг. Ключові події мають стабільні імена: `document.published`, `billing.plan_changed`, `billing.webhook_duplicate_delivery`, `auth.refresh_token_reuse` та інші.
-- `/metrics` у форматі Prometheus: HTTP, WebSocket-з'єднання, тривалість запису CRDT, відбиті шлюзом handshake і повторно пред'явлені квитки (`collab_tickets_replayed_total`). Є і на API, і на collab-порту. Якщо задано `METRICS_TOKEN` (на staging і в production він обов'язковий), без `Authorization: Bearer …` відповідь 401.
-- Прострочені refresh-токени видаляє фонова задача `auth-cleanup` (BullMQ, раз на годину) пачками по 5000, не більше 20 пачок за запуск, тож таблицю надовго не блокує. Раніше рядки лишались назавжди: кожна активна сесія додає новий рядок при кожному оновленні токена (приблизно раз на 15 хвилин). Відкликані, але ще не прострочені токени лишаються, бо по них ловиться повторне використання вкраденого токена.
-- Дерево документів кешується в Redis і скидається при будь-якій зміні структури. Публічні сторінки кешуються в Next (скидаються через ревалідацію) і у версіонованому кеші Redis на боці API. Кеш лежить в окремому Redis (`redis-cache`, `REDIS_CACHE_URL`; без змінної — у головному), а pub/sub, BullMQ і ліміти лишаються в головному з `noeviction`. Політика кеш-Redis — `volatile-lru`, а не `allkeys-lru`: лічильники версій живуть без TTL, і витіснення лічильника скинуло б версію до 0 і повернуло б застарілий запис; `volatile-lru` витісняє лише значення з TTL. Промах кешу заповнює один запит: він бере `SET NX` на ключ заповнення, а решта до секунди чекають на готове значення і йдуть у БД самі, лише якщо заповнення впало або зависло. Версія й значення версіонованого кешу читаються одним Lua-скриптом за один запит до Redis. Цей скрипт і скрипт лімітів зареєстровані через `defineCommand`, тому йдуть як `EVALSHA`, без пересилання тексту скрипта на кожен запит.
-- Конфіг читається з одного `.env` у корені на профіль: `.env` для dev, `.env.staging` для staging (шаблони `.env.example`, `.env.staging.example`), `.env.test` для тестів. Бекенд не стартує, якщо змінної бракує. Необов'язкові змінні: `INTERNAL_BIND_ADDRESS` — адреса хоста, на якій публікуються Postgres, Redis, API й консоль MinIO (за замовчуванням `127.0.0.1`), `DATABASE_POOL_SIZE` — розмір пулу Postgres на процес (за замовчуванням 10), `POSTGRES_SHARED_BUFFERS`, `POSTGRES_EFFECTIVE_CACHE_SIZE`, `POSTGRES_WORK_MEM` — пам'ять Postgres у compose (за замовчуванням 256MB, 1GB, 8MB), `REDIS_CACHE_URL` — окремий Redis для кешу, `QUEUE_WORKERS_ENABLED` — чи запускати воркери черг у цьому процесі (за замовчуванням так). У Docker застосунок ходить у Postgres через PgBouncer у transaction mode, а міграції — напряму, бо `prisma migrate` тримає сесійний advisory-лок. Валідація запускається лише під час старту застосунку, а не під час імпорту конфігу, тому unit-тести бекенду проходять без жодного `.env`, як і в CI.
+Full-text search over a workspace with permissions applied (the same resolver as the tree).
 
-## Тести
+- The `simple_unaccent` text search configuration (`simple` + `unaccent`) ignores accents both in the index and in the
+  query, so "resume" finds "Résumé".
+- Every word is a prefix (`word:*`, from 3 characters), so "докум" finds "документ".
+- Words of 4+ letters also match other forms of the word through `pg_trgm`: `unaccent(word) <% search_text`
+  (`word_similarity`, served by a trigram GIN index on `search_text`, which holds the unaccented title and the first
+  50 000 characters). "документи" therefore finds "документ" and "документами".
+- Every word must match, as a prefix or as a similar word. Ranking and highlighting use the prefix or a shorter stem,
+  so other word forms are highlighted too. `ts_headline` parses only the first 4000 characters.
+- Search has its own limit of 60 requests per minute per user.
+
+## Tricky situations
+
+- **Two people type in the same paragraph.** Yjs merges both insertions. We found a bug in `@tiptap/y-tiptap`: with
+  our `blockId` attribute the caret jumped back after a remote edit and text came out reversed. The
+  `editor/stable-selection.ts` plugin fixes it by restoring the selection from Yjs relative positions.
+- **A page is deleted while it is being edited.** The gateway persists unsaved changes and closes the sockets with
+  4410; the editor shows that the page was deleted. It can be restored from the trash.
+- **A workspace is deleted while pages are open.** Gateways are told to flush and close before the rows go away, and
+  once more afterwards for anyone who reconnected in between; its files are removed by a background job with retries.
+- **Publishing with unsaved changes.** The frontend does not publish while the socket is offline or local changes are
+  unsent. Before publishing, the API asks every gateway instance with the page open to flush, and projects the page
+  immediately. An edit still in flight is saved by the next flush, which triggers revalidation on its own.
+- **Publishing twice.** Two concurrent publishes return the same address, not an error.
+- **The same CRDT change arrives twice.** Yjs ignores it, and the hash keeps it from being duplicated in the database.
+- **The same webhook arrives twice.** Events have a unique `external_event_id`: a repeat only increments the delivery
+  counter; the payment and the plan change happen exactly once.
+- **Two payments for one checkout session** (double click on "Pay" produces two events). The handler first switches
+  the session to `COMPLETED` atomically, so the second event creates no second payment and only logs
+  `billing.checkout_already_completed`.
+- **Several tabs refresh the token at once.** The first request rotates it; the others get a sibling token of the same
+  family for 10 seconds instead of an error. Logout revokes the whole refresh family. An already issued access token
+  stays valid for the rest of its 15 minutes (the usual price of stateless JWT); a socket opened with it lives no
+  longer than the token.
+
+## Comments and mentions
+
+A comment is attached to the block under the cursor and opens a thread: replies, resolve and reopen. Mentions are
+typed in the text: `@` opens a list of people who can view the page (arrows, `Enter`/`Tab`, `Esc`). Only the `@Name`
+mentions still present in the text are taken, and the backend checks again that each mentioned person can view the
+document. Notifications are created by the `notifications` worker with a deduplication key, so a retried job does not
+duplicate them. Before creating them the worker re-checks access of all recipients together, with three queries
+regardless of their number: someone who was removed from the workspace, restricted, or lost a share learns nothing
+about the reply or mention. The inbox shows the current document title only while the person still has access.
+
+## Billing and storage
+
+Three plans: Free, Pro and Team, with limits on members, pages and storage. Payment imitates Stripe: a checkout
+session is created, you press "Pay" on the payment page, the mock provider sends an HMAC-signed webhook, and a worker
+processes it through a queue. Outside production there is a "Redeliver" button to check idempotency by hand. Over a
+limit, creating a page or inviting someone shows an explanation and an upgrade offer, not a 500. Downgrading (TEAM →
+PRO, or cancelling to Free) is allowed only when the current members, pages and files fit the lower plan; otherwise
+the API answers 409 `PLAN_DOWNGRADE_BLOCKED` and says what has to shrink. The webhook applies the plan without another
+check, because the payment already happened. People a single page is shared with are guests and do not count as
+members.
+
+A `subscription.deleted` event is applied only if its id matches the workspace's current subscription, so a late
+event about an old subscription does not downgrade a new one.
+
+Storage is counted as used: `storage_used_bytes` grows when an upload is confirmed. The browser uploads to a temporary
+`uploads/…` key; on confirmation the server checks size, type and signature and copies exactly the checked version
+(by ETag) to the permanent key, so reusing the presigned URL afterwards cannot swap the file. A public page serves only
+images present in its published content, checked against the cached sanitised blocks. The `storage-cleanup` job
+(BullMQ, every 15 minutes) removes unfinished uploads older than 15 minutes and files that no page of the workspace
+and no version of their document has referenced for more than a day. References are checked incrementally: at most
+2000 files per run, the least recently checked first, and a referenced file is not checked again for a day. Deleting
+a workspace removes all its files in a background job (`cleanup-workspace-storage`, retried on storage errors).
+
+## Security
+
+- **XSS.** Block content is sanitised on the server before projection: only known block types and marks, links only
+  `http`, `https` and `mailto`, invisible characters stripped. The public page renders from the block tree without
+  `dangerouslySetInnerHTML`. Comment bodies are sanitised once and stored as plain text (no double-escaped entities).
+- **Validation.** class-validator DTOs on every endpoint plus form validation on the frontend.
+- **IDOR.** Every document request goes through the permission resolver; someone else's id gives 404.
+- **Tokens.** Asymmetric signing (Ed25519): only the API has `JWT_PRIVATE_KEY`; collab, worker and the Next.js edge
+  only verify. Tokens are verified with `algorithms: ['EdDSA']`, so an HS256 token "signed" with the public key is
+  rejected.
+- **Internal secrets.** One secret per purpose: `INTERNAL_API_SECRET` for Next.js → API calls (rate-limit bypass for
+  public pages and images, slug checks), `FRONTEND_REVALIDATE_SECRET` only for revalidation, `BILLING_WEBHOOK_SECRET`
+  for webhooks.
+- **Client IP.** Next.js keeps a client-sent `X-Forwarded-For` and forwards it to the API, which trusts the Next.js
+  container. `frontend/server/client-ip.cjs` is preloaded with `node --require` (dev, start, Docker, CI) and replaces
+  the header with the TCP peer address, or with the entry added by the `TRUSTED_PROXY_HOPS` proxies in front of
+  Next.js, so per-IP limits cannot be bypassed by rotating the header.
+- **Correlation ids.** `x-correlation-id` is accepted only as a UUID, on the frontend and the backend; anything else is
+  replaced with a new UUID, so clients cannot inject arbitrary strings into logs.
+- **Redirect after sign-in.** `?next=` is accepted only as a same-site path: values with control characters or `\` are
+  rejected, the rest is parsed as a URL and must stay on the same origin.
+- **API paths from Server Actions and loaders.** Ids from Server Action arguments or route params are put into API
+  paths only through `apiPath`, which allows `[A-Za-z0-9_-]` only. The server API client also rejects `.`, `..` and
+  encoded `/`, `\`, `.` segments.
+- **Collab gateway against a malicious client.** Two token buckets per connection: 50 messages per second (burst 300)
+  and 256 KB per second (burst 8 MB, enough for an offline sync); exceeding them closes the socket with 4529 and the
+  client reconnects. A document is limited to 16 MB of Yjs state: the gateway keeps an estimate, measures exactly only
+  near the limit, and an update that would exceed it is not applied and closes the socket with 4413 ("Page too
+  large"). Awareness state is limited to 4 KB with only `user` (the name is set by the server) and `cursor`. Messages
+  sent before the room has loaded are limited by the same burst. A client that does not read its socket is dropped
+  when more than 32 MB are queued for it.
+- **Gateway handshake.** The ticket is verified first (signature only, no database), so forged or expired tickets get
+  401 without using the shared handshake limit (200 per second). Then per-user limits apply: 2 handshakes per second
+  (burst 20) and at most 50 open sockets per instance; above them 429 with `Retry-After`. Only then the database is
+  queried.
+- **Rate limits** live in Redis:
+  - sign-in counts only failures: 5 per 15 minutes per account (email); a successful sign-in resets the counter. A
+    spike of failures (300 per minute) logs `auth.login_failure_spike` for alerting;
+  - sign-up: 10 per minute per client IP;
+  - token refresh: 30 per minute per refresh token;
+  - search: 60 per minute per user;
+  - saving and restoring versions: 10 per minute per user;
+  - creating share links: 10 per minute per user; sharing by email: 30 per minute per user; other authenticated
+    requests: 300 per minute per user; anonymous requests are counted per IP;
+  - public pages and images are requested by Next.js on behalf of all visitors, so requests carrying
+    `x-internal-secret` (`INTERNAL_API_SECRET`) are not limited (`@UnthrottledForInternalCaller`); direct anonymous
+    requests are. Caches (ISR in Next and the versioned Redis cache) absorb the load.
+- **Logs.** `authorization`, `cookie` and `x-share-token` headers are stripped from request logs.
+- **Ports in Docker.** Only ports the browser needs are published: Next.js, the collab gateway and the MinIO S3 port
+  (for presigned URLs). Postgres, Redis (no password), the API and the MinIO console listen only on `127.0.0.1` of the
+  host (`INTERNAL_BIND_ADDRESS`).
+- **Password hash.** `password_hash` is read only during sign-in; every other user query selects `id`, `email`, `name`
+  and `avatarUrl` only (`publicUserSelect`).
+- **Other.** argon2 passwords, helmet, CORS allow-list, presigned URLs with size and type checks and a signature check
+  of the first bytes (PNG, JPEG, GIF, WebP). Next.js sends `X-Frame-Options: DENY`, a CSP with
+  `frame-ancestors 'none'` and `object-src 'none'`, `nosniff`, `Referrer-Policy` and `Permissions-Policy`. Swagger is
+  disabled on staging. Sign-up answers 409 for a taken email: without email verification this cannot be hidden.
+
+## Logs, metrics, cache
+
+- Logs are JSON (pino) with a `correlationId` that flows from the edge middleware through the API into the queues.
+  Key events have stable names: `document.published`, `collab.projected`, `collab.version_restored`,
+  `billing.plan_changed`, `auth.refresh_token_reuse` and others.
+- `/metrics` in Prometheus format: HTTP, WebSocket connections, CRDT flush duration, rejected handshakes and replayed
+  tickets (`collab_tickets_replayed_total`), on both the API and the collab port. With `METRICS_TOKEN` (mandatory on
+  staging and production), requests without `Authorization: Bearer …` get 401.
+- Expired refresh tokens are deleted by the `auth-cleanup` job (BullMQ, hourly) in batches of 5000, at most 20 batches
+  per run. Revoked but unexpired tokens stay, because they detect reuse of a stolen token.
+- The document tree is cached in Redis per workspace (shared by all members; each member's visibility is applied on
+  top) and invalidated on any structural or restriction change. Public pages are cached in Next (cleared by
+  revalidation) and in the versioned Redis cache of the API. Caches live in a separate Redis (`redis-cache`,
+  `REDIS_CACHE_URL`; without it the main one), while pub/sub, BullMQ and rate limits stay in the main `noeviction`
+  Redis. The cache Redis uses `volatile-lru`, not `allkeys-lru`: version counters have no TTL and evicting one would
+  reset the version and resurrect a stale entry. A cache miss is filled by one request (`SET NX` on a fill key); the
+  others wait up to a second. The versioned cache reads version and value with one Lua script; scripts are registered
+  with `defineCommand` and run as `EVALSHA`.
+
+## Tests
 
 ```bash
 cd backend  && npm test            # unit
-cd backend  && npm run test:e2e    # API + WebSocket, потрібні Postgres, Redis і MinIO з .env.test
-cd frontend && npm test            # компоненти й утиліти
-cd frontend && npm run test:e2e    # Playwright, потрібен запущений стек
+cd backend  && npm run test:e2e    # API + WebSocket, needs Postgres, Redis and MinIO from .env.test
+cd frontend && npm test            # components and utilities
+cd frontend && npm run test:e2e    # Playwright, needs the running stack
 ```
 
-- **Unit:** визначення прав із урахуванням шерингу, злиття CRDT (різний порядок, повтори, конвергенція трьох копій, компакція), ідемпотентність webhook, санітизація, пошуковий запит.
-- **e2e бекенду й Playwright покривають усі три сценарії з ТЗ:**
-  1. воркспейс → сторінка → запрошений Viewer, який не може редагувати ні в UI, ні через API, ні через сокет;
-  2. двоє одночасно редагують одну сторінку, і жодна зміна не губиться (плюс офлайн-злиття й видалення під час редагування);
-  3. публікація → публічна сторінка через SSR/ISR → після правки вона показує новий текст.
-- **Файли:** завантаження картинки через presigned URL у справжній MinIO, перевірка типу й розміру, облік сховища, доступ на скачування тільки з правами. Те саме в браузері: картинка з'являється в редакторі й на публічній сторінці.
-- **Захист після рев'ю** (`hardening.e2e-spec.ts` та розширені `attachments`, `viewer-access`): ліміт логіну й посилань не обходиться ротацією `X-Forwarded-For`; відновлення піддерева з кошика не перевищує ліміт документів; паралельний publish ідемпотентний; видалення воркспейсу знімає його сторінки з публікації; другий інстанс шлюзу отримує ще не збережені правки першого; сокет за простроченим посиланням закривається; після прийняття запрошення з вищою роллю відкритий read-only сокет перепідключається, і правки нового Editor зберігаються; очищення сховища видаляє лише файли без посилань і звільняє місце, а незавершені завантаження резервують його; Admin не може запросити Admin; інбокс не показує нову назву сторінки, до якої людина втратила доступ. Unit-тести додатково покривають дві оплати однієї checkout-сесії, запізнілу `subscription.deleted` і порядок інвалідації кешу перед ревалідацією.
-- **Згадки й undo:** Playwright перевіряє, що `@` у коментарі пропонує учасника, згаданий отримує сповіщення і переходить з нього на сторінку, а undo/redo в редакторі відкочує й повертає правки. Unit-тести покривають розбір `@Ім'я` з тексту.
-- **Друге рев'ю** (`review-fixes.e2e-spec.ts`, розширений `attachments` і unit-тести): ліміт refresh не обходиться ротацією `X-Forwarded-For`, а вдалий логін скидає лічильник невдалих; сокет закривається з кодом 4001, коли спливає access-токен, і після перепідключення з новим токеном правки зберігаються; відновлення з кошика не повертає підсторінку, видалену раніше окремо; файл, що не є картинкою заявленого типу, не підтверджується. Unit: проєкція з журналу в БД, коли інстанс відстав; глибока вкладеність і збій витягування проєкції не втрачають оновлення; санітизація awareness; сигнатури картинок; повторна ревалідація; ліміти логіну. Фронтенд: перевірка `attachmentId` перед `src` і помилка middleware без `JWT_ACCESS_SECRET`.
-- **Третє рев'ю** (`second-review.e2e-spec.ts`, unit `collab-remote-persistence`, `second-review`, `auth-limits`): 320 невдалих логінів на чужі email не блокують вхід іншим; один клієнт вичерпує лише свій ліміт реєстрацій; повторний PUT за presigned URL після підтвердження не підміняє картинку, а осиротілий об'єкт прибирається; публічна сторінка не віддає картинку, якої вже немає у вмісті; даунгрейд при перевищенні лімітів відмовляє з поясненням; правку з інстансу шлюзу, що впав до запису, зберігає інший інстанс, а коли автор записав сам, дубля немає; сповіщення про відповідь і згадку не отримує той, хто втратив доступ. Фронтенд: заголовки безпеки.
-- **Четверте рев'ю** (unit `collab-remote-persistence`): пізнішу правку зберігає інший інстанс, навіть якщо автор упав уже після того, як підтвердив попередню; відповідь на `sync-request` від інстансу, у якого все записано, повторно не пишеться, а від інстансу з незбереженими правками отримувач записує сам.
-- **Продуктивність** (`performance.e2e-spec.ts`, unit `performance-fixes`, фронтенд `internal-caller`): Next із секретом читає публічну сторінку понад ліміт без 429, а анонімний клієнт і запит із підробленим секретом обмежені; серія правок дає одну задачу індексації на вікно в справжній BullMQ, а правка після вікна створює нову; картинка публічної сторінки перевіряється за кешованими блоками без читання вмісту документа; метадані документа не вибирають `contentText` і `contentBlocks`; обидва серверні виклики Next передають секрет.
-- **Масштабування** (unit `scaling`, фронтенд `jittered-reconnect`): 50 натискань у межах вікна йдуть у Redis одним повідомленням з тим самим вмістом, а запис до кінця вікна спершу публікує пачку і підтверджує саме її хеш; token bucket пропускає запас і далі поповнюється з заданою швидкістю, а шторм handshake понад запас отримує 503 з `Retry-After` ще до запитів у БД; жоден процесор черги не стартує сам, воркер-процес запускає всі черги, а API з вимкненими воркерами нічого не споживає; кеш і лічильники версій ідуть у кеш-Redis, ліміти — в головний, а без `REDIS_CACHE_URL` використовується головне з'єднання; 20 одночасних промахів кешу роблять один запит до БД, невдале заповнення звільняє блокування, а завислого заповнювача чекають не довше секунди; клієнт перепідключається з випадковою затримкою між половиною і повним експоненційним кроком, не перепідключається після термінальних кодів і пропускає очікування, коли мережа повертається.
-- **Обмеження одночасних записів** (unit `flush-concurrency`): обмежувач не пускає більше заданої кількості задач, запускає чергу по порядку і звільняє місце після помилки; 40 кімнат, що скидають правки разом, тримають у БД не більше 5 записів одночасно, і всі 40 зберігаються; ліміт береться з половини `DATABASE_POOL_SIZE`; транзакція запису CRDT чекає з'єднання довше за стандартні 2 секунди Prisma.
-- **Легкі запити** (unit `lean-queries`): згадки в коментарі перевіряються одним пакетним запитом на всіх людей, а не 3–4 запитами на кожного, і люди без доступу відкидаються; кошик і «Поділилися зі мною» не читають `contentText` і `contentBlocks`; списки учасників і доступів, шеринг за email, оновлення токена й профіль не читають хеш пароля.
-- **Квитки для шлюзу** (`collab-ticket.e2e-spec.ts`, unit `collab-ticket`, фронтенд `collab-ticket`): квиток з API відкриває свій документ, а для іншого документа не підходить; access-токен сокет більше не відкриває; REST API не приймає квиток як bearer; квиток не діє довше 60 секунд і довше сесії, з якої виданий; без входу чи з кривим `documentId` квиток не видається; перепідключення клієнта йде через отримання нового квитка; квиток відкриває лише один сокет: другий handshake з тим самим квитком отримує 401, а новий квиток підключається; кожен квиток має свій ID, а квиток без ID не приймається.
-- **Безпека шлюзу й редіректів** (unit `collab-abuse-limits`, фронтенд `routes`, `api-path`, `connection-status`): потік повідомлень понад запас закриває сокет кодом, після якого клієнт перепідключається, а звичайний набір під ліміт не потрапляє; правка, що вивела б документ за 16 МБ, не застосовується, а правки великого документа під межею проходять; awareness втрачає сторонні поля, завеликий стан відкидається; `?next=` з табуляцією, переносом, `\` чи `..` до сторінки входу не веде на інший origin; ID з `..`, `/` чи закодованими розділювачами не потрапляють у шлях до API.
-- **Гарячі точки під навантаженням** (unit `load-hotspots`, `search-query`): правка, після якої видимий вміст не змінився, пишеться в журнал, але не переписує рядок документа і не збільшує версію, а наступна справжня правка збільшує; зміна тільки заголовка рахується зміною і скидає дерево; без зміни проєкції шлюз не ставить задачі індексації й ревалідації; зміна ролі одного учасника перевіряє лише його сокет, а не всі 21 у кімнаті; без списку користувачів усі прямі з'єднання кімнати перевіряються одним пакетом запитів, а з'єднання за посиланням — окремо; останнє слово коротше 3 символів не стає префіксом.
-- **Дрібні оптимізації** (unit `small-optimizations`): запис правки повертає slug публікації, і сповіщувач не робить по нього окремий запит; кеш дерева й публічної сторінки читається однією командою Redis, а промах пишеться під прочитану версію; на справжньому клієнті ioredis зареєстровані обидві команди, і ліміти не викликають `EVAL`; awareness автора доходить до іншого учасника, але не повертається йому самому; перевірка доступу адресатів сповіщень повертає лише тих, хто бачить сторінку, і порожній результат для видаленого документа.
-- **Зловживання шлюзом і чистка** (unit `gateway-abuse`, оновлений `scaling`): 800 handshake з підробленим квитком не роблять жодного запиту в БД і не заважають справжньому користувачу підключитися; користувач, що перепідключається в циклі, отримує 429, а інший підключається; понад 50 сокетів на користувача не відкривається; повтор уже використаного квитка 40 разів поспіль отримує 401, не доходить до БД і не витрачає ліміт власника, який далі підключається новим квитком; клієнта, який шле флуд, поки кімната завантажується, закрито, і нічого з буфера не застосовано; клієнта, що не читає сокет, відключено, а інші учасники отримують правки далі; прострочені refresh-токени видаляються пачками, і за запуск не більше 20 пачок; staging і production не стартують із секретами з `.env.example`, плейсхолдерами чи одним секретом на два призначення, а development стартує.
-- **Поступова чистка сховища** (unit `storage-cleanup-scan`): файли без посилань видаляються, а знайдені позначаються й наступні запуски протягом доби їх не перевіряють і вміст сторінок не читають; за запуск перевіряється не більше 2000 файлів, а наступний продовжує з тих, що перевірялись найдавніше; вміст воркспейсу читається один раз на запуск, а не на кожні 200 файлів; файли, завантажені менше доби тому, не чіпаються.
-- **Межі історії версій** (unit `version-history-limits`, `hardening.e2e-spec.ts`): кожен вид версій обрізається до своєї межі (50 автоматичних, 30 ручних, 20 резервних) і не видаляє версії інших видів; на сторінці не буває більше версій, ніж показує історія; повторне ручне збереження без змін повертає ту саму версію і не читає документ, а після правки створює нову; автознімок того самого вмісту не замінює ручного збереження; 11-те збереження версії за хвилину отримує 429 навіть із різних IP, а в історії лишається одна ручна версія.
-- **Опційне з ТЗ:** компонентні тести фронтенду й тест ревалідації з замоканим `revalidateTag`.
+- **Unit (backend):** permission resolution with restrictions and inheritance (single page, whole tree, very deep
+  trees), the visible tree, moving pages out of restrictions, restricting a page, search terms and permission
+  filtering; CRDT merge (order, duplicates, convergence of three copies), append/projection/compaction (late rows,
+  lagging instances, deleted authors, deep nesting, failing projections), background projection and compaction jobs,
+  zstd snapshots, restore locking (409, 4503 close, refused joins, lock released on failure), workspace deletion order;
+  webhook idempotency, sanitisation, Ed25519 tokens and collab tickets, deployment secret checks, correlation ids,
+  abuse limits of the gateway, rate limits, caches, version history limits, storage cleanup.
+- **Backend e2e and Playwright cover the three scenarios from the specification:**
+  1. workspace → page → invited Viewer who cannot edit in the UI, through the API or through the socket;
+  2. two people edit one page at once and no change is lost (plus offline merge and deletion during editing);
+  3. publish → public page through SSR/ISR → after an edit it shows the new text; an unpublished slug answers 404,
+     also to `HEAD`.
+- Further e2e suites cover files in a real MinIO, hardening after reviews (`hardening`, `review-fixes`,
+  `second-review`), performance (`performance`) and collab tickets (`collab-ticket`).
+- **Frontend (vitest):** Ed25519 verification in the middleware, the 404 rewrite for unknown slugs, client IP from
+  `X-Forwarded-For`, correlation ids, the collab session hook under StrictMode and the restoring state, the workspace
+  access control in the share panel, routes and API paths, connection status, reconnect jitter, security headers.
 
-Зараз: unit бекенду — 208 тестів у 26 файлах, e2e бекенду — 73 у 11 файлах, vitest фронтенду — 88 у 15 файлах, Playwright — 6 сценаріїв у 5 файлах.
+Current counts: backend unit 258 tests in 29 files, frontend vitest 110 tests in 20 files, backend e2e 11 files,
+Playwright 6 scenarios in 5 files.
 
-CI на кожен push і PR: lint, typecheck, unit, build і e2e окремо для бекенду і для фронтенду. Для e2e CI збирає MinIO, а фронтендовий job піднімає весь стек і запускає Playwright.
+CI on every push and PR: lint, typecheck, unit, build and e2e separately for backend and frontend. For e2e CI builds
+MinIO, and the frontend job starts the whole stack and runs Playwright.
 
-## Що не зроблено або зробив би інакше
+## Not done, or done differently with more time
 
-- Справжні листи не надсилаються: мок-мейлер пише їх у лог, запрошення видно в inbox застосунку.
-- Запрошення з inbox приймається, якщо email акаунта збігається з адресою в запрошенні, а пошта при реєстрації не підтверджується. Тому якщо запрошена людина ще не зареєстрована, хтось інший може першим зареєструватися на її email і прийняти запрошення. Це компроміс мок-пошти: без справжніх листів токен із листа нікому доставити. З реальною поштою я б додав підтвердження email або приймав запрошення лише за токеном із листа.
-- Невідомий публічний slug при першому запиті повертає 200 зі сторінкою «не опубліковано» і `noindex`. Так поводиться Next з Cache Components. Явно кривий slug отримує справжній 404 ще в middleware.
-- Кілька інстансів collab-шлюзу синхронізуються через Redis: живі сесії обліковуються окремо для кожного інстансу, перед публікацією записують зміни всі інстанси, а при відкритті кімнати новий інстанс дотягує стан з інших. Правку, що прийшла від іншого інстансу, отримувач тримає як непідтверджену, доки автор не повідомить через Redis, що записав її. Якщо підтвердження немає 20 секунд (автор упав) або сесія закривається, отримувач записує правку сам; повторний запис безпечний, бо Yjs ігнорує дублікати. Таймер перевірки перезапускається, поки є непідтверджені правки, тож правки останніх секунд перед падінням автора теж не залишаться тільки в пам'яті. Відповідь на `sync-request` позначається як уже збережена, лише якщо в інстансу, що відповідає, немає незаписаних правок; інакше отримувач страхує її так само. Це покрито e2e-тестом із двома шлюзами й unit-тестами з «падінням» автора, але під навантаженням я це не ганяв.
-- Якщо інстанс шлюзу аварійно впаде, його запис у Redis про живу сесію лишиться до закінчення TTL (доба; кожен запис правок його продовжує). Publish такої сторінки чекатиме відповіді 3 секунди, а потім продовжить.
-- Кожен запис правок (раз на ~2 с, поки йде редагування) перечитує стан документа з БД і заново рахує проєкцію під блокуванням рядка. Для сторінок розміру Notion-нотаток це мілісекунди, але для дуже великих документів я б рахував проєкцію інкрементально або виніс її в окрему чергу.
-- Справжню IP-адресу клієнта API не знає: перед Next немає довіреного проксі. У production я б поставив nginx чи балансувальник, що перезаписує `X-Forwarded-For`; тоді ліміти за IP на реєстрацію та анонімні запити стали б надійним захистом, а не лише захистом від випадкового шквалу.
-- CSP без обмеження `script-src`: для цього Next потребує nonce на кожен запит, а це вимикає статичну частину сторінок. Захист від XSS тримається на серверній санітизації та рендері без `dangerouslySetInnerHTML`.
-- Postman-колекції немає: Swagger повний, а `/api/docs-json` імпортується в Postman.
-- Зі збільшенням обсягу я б виніс пошук у Meilisearch, а навантажувальний тест шлюзу (див. нижче) ганяв би регулярно, а не вручну.
+- Real emails are not sent: the mock mailer logs them, and invitations appear in the app inbox.
+- An invitation is accepted from the inbox when the account email matches the invited address, and emails are not
+  verified at sign-up, so someone could register an invited address first. With real email I would add verification or
+  accept invitations only via the token from the email.
+- Several gateway instances synchronise through Redis. An edit received from another instance is kept as unconfirmed
+  until its author reports it as persisted; if no confirmation arrives within 20 seconds (the author crashed) or the
+  session closes, the receiver persists it itself (duplicates are harmless). Covered by an e2e test with two gateways
+  and unit tests with a "crashing" author, but not exercised under load.
+- If a gateway instance crashes, its live-session marker in Redis stays until its TTL (a day, extended by each
+  flush). Publishing such a page waits 3 seconds for an answer and then continues.
+- Rate limits per IP rely on `TRUSTED_PROXY_HOPS` being set correctly for the proxies in front of Next.js.
+- The CSP does not restrict `script-src`: that needs a nonce per request in Next, which disables the static part of
+  pages. XSS protection relies on server-side sanitisation and rendering without `dangerouslySetInnerHTML`.
+- No Postman collection: Swagger is complete, and `/api/docs-json` imports into Postman.
+- With more data I would move search to Meilisearch and run the gateway load test regularly.
 
-## Навантажувальний тест
+## Load test
 
-Прогнаний вручну на локальному Docker-стеку: один Mac (8 ядер, 16 ГБ), Docker Desktop, по одному інстансу кожного сервісу, генератор навантаження (autocannon і Node-клієнти y-websocket) на тій самій машині. Цифри показують порядок величин для одного інстансу, а не стелю системи. Тест проганявся двічі: до змін із розділу «Масштабування» і після них (стек з `worker`, `redis-cache` і `pgbouncer`), на свіжих документах.
+Run by hand on the local Docker stack: one Mac (8 cores, 16 GB), Docker Desktop, one instance of each service, load
+generators (autocannon and Node y-websocket clients) on the same machine. The numbers show orders of magnitude for one
+instance, not the system's ceiling. They were measured before the projection moved to a background job; the write path
+is lighter now and has not been re-measured.
 
-**Публічна сторінка** (200 абзаців, ~80 КБ HTML), після змін:
+**Public page** (200 paragraphs, ~80 KB HTML):
 
-| Сценарій | Запитів/с | p50 / p99 | Результат |
+| Scenario | Requests/s | p50 / p99 | Result |
 |---|---|---|---|
-| Через Next, 50 з'єднань | 581–665 (до: 675) | 68–75 / 147–223 мс | усі 200 |
-| Через Next, 200 з'єднань | 645 (до: 652) | 158 / 401 мс | 184 таймаути з ~19,3 тис. |
-| API напряму, із секретом Next | 1384 (до: 1371) | 32 / 75 мс | усі 200 |
-| API анонімно | — | — | перші 300 — 200, далі 429 |
+| Through Next, 50 connections | 581–665 | 68–75 / 147–223 ms | all 200 |
+| Through Next, 200 connections | 645 | 158 / 401 ms | 184 timeouts of ~19.3k |
+| API directly, with the internal secret | 1384 | 32 / 75 ms | all 200 |
+| API anonymously | — | — | first 300 → 200, then 429 |
 
-Next віддає сторінку з кешу (`x-nextjs-cache: HIT`), Postgres майже не навантажений; стеля — один процес Next на одному ядрі. Цього шляху зміни не торкались, розкид між прогонами — шум машини.
+Next serves the page from cache (`x-nextjs-cache: HIT`) and Postgres is almost idle; the ceiling is one Next process
+on one core.
 
-**REST від 99 користувачів** (дерево, документ, пошук, сповіщення): ~860–890 запитів/с, усі 200, p50 45–56 мс, p99 178–301 мс (до: 168 мс). PgBouncer на одній машині не пришвидшує запити і трохи розхитує хвіст: це ще один мережевий хоп. Його користь — у кількості з'єднань: зараз API, воркер і шлюз тримають по пулу на 10, а до Postgres доходить лише пул PgBouncer, і з репліками процесів ця різниця росте. Найдорожчий для БД пошук: ~600 запитів/с лише пошуку завантажують Postgres на ~190% CPU, інші ендпоінти — 2–25%.
+**REST from 99 users** (tree, document, search, notifications): ~860–890 requests/s, all 200, p50 45–56 ms, p99
+178–301 ms. Search is the most expensive for the database: ~600 searches per second keep Postgres at ~190% CPU, other
+endpoints 2–25%.
 
-**Совмісне редагування** (кожен редактор друкує ~3 символи на секунду і рухає курсор; затримка — від натискання до появи символу в іншого клієнта):
+**Collaborative editing** (each editor types ~3 characters per second and moves the cursor; latency from keystroke to
+the character appearing for another client):
 
-| Сценарій | Сокетів | Натискань/с | p50 / p95 / p99, до | p50 / p95 / p99, після | Збіглися / збережено |
-|---|---|---|---|---|---|
-| 38 кімнат по 5 редакторів | 228 | 570 | 1 / 4 / 25 мс | 1 / 4 / 18 мс | 38/38, 38/38 |
-| 1 кімната, 50 редакторів | 51 | 150 | 2 / 16 / 45 мс | 2 / 13 / 59 мс | 1/1, 1/1 |
-| Обидва разом | 279 | 720 | 30 / 322 / 563 мс | 21 / 222 / 358 мс | 39/39, 39/39 |
+| Scenario | Sockets | Keystrokes/s | p50 / p95 / p99 | Converged / saved |
+|---|---|---|---|---|
+| 38 rooms × 5 editors | 228 | 570 | 1 / 4 / 18 ms | 38/38, 38/38 |
+| 1 room, 50 editors | 51 | 150 | 2 / 13 / 59 ms | 1/1, 1/1 |
+| Both together | 279 | 720 | 21 / 222 / 358 ms | 39/39, 39/39 |
 
-Злиття апдейтів за 40 мс зменшило кількість повідомлень у Redis з 87 389 (раніше кожен апдейт ішов окремим повідомленням) до 40 757, тобто на 53% при тому самому навантаженні; з частішим набором у кімнаті злиття ефективніше. Під повним навантаженням шлюз однаково займає одне ядро, тож межа одного інстансу — близько 700 натискань на секунду; далі потрібен розподіл кімнат між інстансами (див. нижче).
+Merging updates over 40 ms cut Redis messages from 87 389 to 40 757 (−53%) under the same load. Under full load the
+gateway uses one core, so one instance tops out around 700 keystrokes per second; beyond that rooms need to be spread
+across instances. A reconnect storm of 800 sockets synchronised in 2.3 s (p50 1.2 s) with the handshake limit
+answering 503 to 592 of them first; 200 concurrent requests after a cache invalidation made 1–2 database queries.
 
-**Нові сценарії після змін:**
-- шторм перепідключень: 800 сокетів відкриваються одночасно. Ліміт шлюзу відбив 592 handshake відповіддю 503, клієнти повторили, і всі 800 синхронізувались за 2,3 с (p50 1,2 с) без жодної відмови;
-- масовий промах кешу: після інвалідації публічної сторінки 200 одночасних запитів до API зробили 1–2 запити до БД замість окремого запиту на кожен промах, усі отримали 200.
+## Scaling
 
-Тест також знайшов вузьке місце: коли ~40 кімнат скидали правки одночасно (усі клієнти відключились разом), шлюз 26 разів отримав «Unable to start a transaction in the given time» — пул на 10 з'єднань і 2 секунди очікування транзакції в Prisma. Дані не губились, бо запис повторювався, але збереження затримувалось. Після обмеження одночасних записів половиною пулу і `maxWait` 10 секунд ті самі сценарії дають 0 таких помилок і 0 попереджень у лозі шлюзу.
+**Already done:**
+- the editing write path is a single append with no lock; projection and compaction are debounced background jobs;
+- flushes are limited to half the connection pool, a CRDT transaction waits up to 10 seconds for a connection,
+  `DATABASE_POOL_SIZE` sets the pool size;
+- edits within 40 ms are merged with `Y.mergeUpdates` before publishing to Redis;
+- the gateway accepts at most 200 handshakes per second (burst 400) and answers 503 with `Retry-After` before any
+  database query, plus 2 per second and 50 open sockets per user; clients reconnect with jittered backoff;
+- BullMQ workers run in a separate `worker` container; the API only enqueues;
+- caches in a separate Redis with `volatile-lru`; a cache miss is filled by one request;
+- PgBouncer in transaction mode; the code uses no session features (advisory locks are transaction-scoped, no
+  `LISTEN`/`NOTIFY`, no session `SET`);
+- access re-checks in the gateway touch only the affected users and documents, batched (`permissionsAmong`);
+- version snapshots are capped and zstd-compressed; storage cleanup is incremental.
 
-## Масштабування
-
-**Що вже зроблено:**
-- запис правок у БД обмежений половиною пулу з'єднань, транзакція чекає на з'єднання до 10 секунд, розмір пулу задається `DATABASE_POOL_SIZE`;
-- правки за 40 мс зливаються через `Y.mergeUpdates` перед публікацією в Redis;
-- шлюз приймає не більше 200 handshake на секунду (запас 400) і відповідає 503 з `Retry-After` ще до запитів у БД (квиток перевіряється раніше, тож підроблені handshake цей ліміт не витрачають), плюс 2 на секунду і 50 відкритих сокетів на користувача, а клієнт перепідключається з випадковою затримкою, тож після падіння шлюзу клієнти повертаються не одночасно;
-- воркери BullMQ в окремому контейнері `worker`, API лише ставить задачі;
-- кеш в окремому Redis з `volatile-lru`, промах кешу заповнює один запит (`SET NX`);
-- застосунок ходить у Postgres через PgBouncer у transaction mode. У коді немає сесійних можливостей, що ламаються в цьому режимі: advisory-локи лише транзакційні, немає `LISTEN`/`NOTIFY` і сесійних `SET`; параметр `options` зі схемою PgBouncer ігнорує, бо схема й так `public`.
-
-- пошук: префіксом (`слово:*`) стає лише останнє слово від 3 символів, бо запит «а» або «п» збігається майже з кожною сторінкою, і Postgres ранжував би їх усі; `ts_headline` розбирає перші 4000 символів тексту замість 20 000 (сніпет однаково з перших збігів); окремий ліміт 60 запитів на хвилину на користувача;
-- повторна перевірка доступу в шлюзі: подія `access-changed` після зміни ролі, видалення учасника, прийняття запрошення чи зміни шарингу несе `userIds`, і шлюз перевіряє лише сокети цих людей. Раніше зміна ролі одного учасника перевіряла по черзі кожен сокет воркспейсу, 3–4 запити до БД на кожен. Коли список невідомий (відкликання посилання), прямі з'єднання кімнати перевіряються одним пакетом із трьох запитів (`permissionsAmong`), а запити по одному лишились тільки для з'єднань за посиланням;
-- запис правок не переписує рядок документа, якщо проєкція не змінилась (див. розділ про CRDT), і тоді не ставить задач індексації й ревалідації;
-- Postgres налаштований під навантаження, autovacuum агресивніший для `document_updates` і `documents`, увімкнений `pg_stat_statements` (див. розділ про БД).
-- фонова чистка сховища перевіряє посилання на файли поступово (не більше 2000 за запуск, кожен файл не частіше ніж раз на добу), а не перебирає всі файли кожні 15 хвилин (див. розділ про білінг).
-- історія версій обмежена 100 знімками на сторінку (окремі межі для автоматичних, ручних і резервних), а збереження й відновлення — 10 запитами на хвилину на користувача, тож `document_snapshots` не росте без меж (див. розділ про CRDT).
-
-**Що впреться далі і що я б зробив:**
-- Усі події всіх документів ідуть одним каналом Redis `collab:events`, і його слухає кожен інстанс шлюзу та кожен процес API. Я б маршрутизував сокети на інстанс за `documentId` (consistent hashing на балансувальнику за шляхом `/collab/:id`) і перейшов на канал на документ, на який підписані лише інстанси з відкритою кімнатою. Це ж закриває присутність між інстансами: зараз awareness через Redis не передається. Це зміна шини між інстансами, тож її я б робив разом із тестами на кілька шлюзів під навантаженням.
-- Запис правок перебудовує Y.Doc і проєкцію під `FOR UPDATE` у процесі шлюзу: ~3 мс для документа на 30 КБ, ~80 мс для 1,5 МБ (заміряно). Під блокуванням я б лишив тільки вставку в журнал, а проєкцію рахував окремою debounce-задачею; але саме на рахунку проєкції під блокуванням зараз тримається узгодженість між інстансами, тож це окрема переробка.
-- `'use cache'` у Next зберігає дані в пам'яті кожного інстансу, а `POST /api/revalidate` потрапляє лише в один. Для кількох реплік потрібен спільний cache handler (Redis) або розсилка ревалідації на всі.
-- Сторінка віддає `Cache-Control: s-maxage=3600, stale-while-revalidate`: CDN перед Next тримав би її годину, і on-demand revalidation його не скидає. Потрібен purge за surrogate key з воркера ревалідації або коротший `s-maxage`.
-- Картинки ходять через Next → API → presigned URL у MinIO, який у compose запущений одним вузлом. Я б віддавав картинки опублікованих сторінок через CDN за стабільним URL і перейшов на S3 або MinIO у distributed-режимі.
-- Для пошуку — read-репліка Postgres, а далі Meilisearch.
+**What hits a wall next, and what I would do:**
+- All events of all documents go through one Redis channel `collab:events`, heard by every gateway and API process. I
+  would route sockets to an instance by `documentId` (consistent hashing on `/collab/:id`) and use a channel per
+  document; that also enables presence across instances (awareness is not relayed through Redis today).
+- `'use cache'` in Next keeps data in each instance's memory, while `POST /api/revalidate` reaches one instance. Several
+  replicas need a shared cache handler (Redis) or revalidation fan-out.
+- Pages are served with `Cache-Control: s-maxage=3600, stale-while-revalidate`: a CDN in front of Next would keep them
+  for an hour, and on-demand revalidation does not purge it. A purge by surrogate key or a shorter `s-maxage` is needed.
+- Images go Next → API → presigned URL in a single-node MinIO. I would serve published images through a CDN at stable
+  URLs and move to S3 or distributed MinIO.
+- For search: a Postgres read replica, then Meilisearch.
