@@ -4,7 +4,7 @@ import { Redis } from 'ioredis';
 import * as Y from 'yjs';
 import { frontendConfig } from '../../config/index.js';
 import { AppException, ErrorCode, ForbiddenAppException, NotFoundAppException } from '../../common/exceptions/index.js';
-import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CACHE, YDOC_FIELDS } from '../../constants/index.js';
+import { CACHE_KEYS, CACHE_TTL_SECONDS, MAX_PAGE_DEPTH, REDIS_CACHE, YDOC_FIELDS } from '../../constants/index.js';
 import { Prisma } from '../../generated/prisma/client.js';
 import { PageMemberAccess, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
@@ -216,7 +216,10 @@ export class DocumentsService {
       await this.planLimits.assertCanCreateDocument(tx, workspaceId);
       await this.lockTree(tx, workspaceId);
       const parentId = dto.parentId ?? null;
-      if (parentId) await this.requireActiveParent(tx, workspaceId, parentId);
+      if (parentId) {
+        await this.requireActiveParent(tx, workspaceId, parentId);
+        await this.assertFitsDepth(tx, parentId, 0);
+      }
       const last = await tx.document.findFirst({
         where: { workspaceId, parentId, deletedAt: null },
         orderBy: { position: 'desc' },
@@ -280,6 +283,8 @@ export class DocumentsService {
         await this.requireActiveParent(tx, workspaceId, dto.parentId);
         if (descendants.includes(dto.parentId)) throw this.invalidMove('A page cannot be moved into its own subpage');
       }
+      // The whole subtree moves along, so its deepest page must still fit under the new parent.
+      await this.assertFitsDepth(tx, dto.parentId, await this.access.subtreeHeight(documentId, tx));
 
       const siblings = await tx.document.findMany({
         where: { workspaceId, parentId: dto.parentId, deletedAt: null, id: { not: documentId } },
@@ -443,6 +448,22 @@ export class DocumentsService {
   private async requireActiveParent(tx: Tx, workspaceId: string, parentId: string): Promise<void> {
     const parent = await tx.document.findFirst({ where: { id: parentId, workspaceId, deletedAt: null }, select: { id: true } });
     if (!parent) throw new NotFoundAppException('Parent document');
+  }
+
+  /**
+   * Limit: a page (with `subtreeHeight` levels of subpages below it) placed under `parentId` must not end up deeper
+   * than MAX_PAGE_DEPTH. Runs under the tree lock, so a concurrent create or move cannot deepen the tree in between.
+   */
+  private async assertFitsDepth(tx: Tx, parentId: string | null, subtreeHeight: number): Promise<void> {
+    const parentDepth = parentId ? await this.access.depthOf(parentId, tx) : 0;
+    if (parentDepth + 1 + subtreeHeight > MAX_PAGE_DEPTH) {
+      throw new AppException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        ErrorCode.PageTooDeep,
+        `Pages can be nested at most ${MAX_PAGE_DEPTH} levels deep`,
+        { maxDepth: MAX_PAGE_DEPTH },
+      );
+    }
   }
 
   private subtreeIds(tx: Tx, rootId: string): Promise<string[]> {

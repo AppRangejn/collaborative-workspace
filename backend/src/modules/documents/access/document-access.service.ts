@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { ForbiddenAppException, NotFoundAppException } from '../../../common/exceptions/index.js';
 import { sha256Hex } from '../../../common/utils/crypto.util.js';
+import { MAX_PAGE_DEPTH } from '../../../constants/index.js';
 import { Prisma } from '../../../generated/prisma/client.js';
 import { DocumentAccessLevel, PageMemberAccess, WorkspaceRole } from '../../../generated/prisma/enums.js';
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
@@ -36,8 +37,13 @@ export interface AccessRequest {
   shareToken?: string;
 }
 
-/** Pages deeper than this are not expected; the bound only protects the recursive query from a corrupted tree. */
+/**
+ * Bound of the recursive tree queries, which only protects them from a corrupted tree (a parent cycle). Create and
+ * move keep real trees within MAX_PAGE_DEPTH, well below this bound, so an ancestor walk always reaches the root.
+ */
 const MAX_TREE_DEPTH = 256;
+
+if (MAX_PAGE_DEPTH >= MAX_TREE_DEPTH) throw new Error('MAX_PAGE_DEPTH must stay below the recursive query bound');
 
 interface ChainRow {
   id: string;
@@ -209,6 +215,35 @@ export class DocumentAccessService {
       )
       SELECT id FROM subtree`;
     return rows.map((row) => row.id);
+  }
+
+  /** Level of a page in its tree: 1 for a root page. Deleted ancestors count, as they still hold the page. */
+  async depthOf(documentId: string, client: Pick<PrismaService, '$queryRaw'> = this.prisma): Promise<number> {
+    const rows = await client.$queryRaw<{ depth: number | null }[]>`
+      WITH RECURSIVE chain AS (
+        SELECT id, parent_id, 1 AS depth FROM documents WHERE id = ${documentId}::uuid
+        UNION ALL
+        SELECT d.id, d.parent_id, c.depth + 1 FROM documents d JOIN chain c ON d.id = c.parent_id
+        WHERE c.depth <= ${MAX_TREE_DEPTH}
+      )
+      SELECT max(depth)::int AS depth FROM chain`;
+    return rows[0]?.depth ?? 0;
+  }
+
+  /**
+   * Levels below a page: 0 for a page without subpages. Deleted subpages count, because restoring them brings them
+   * back at the same place.
+   */
+  async subtreeHeight(rootId: string, client: Pick<PrismaService, '$queryRaw'> = this.prisma): Promise<number> {
+    const rows = await client.$queryRaw<{ height: number | null }[]>`
+      WITH RECURSIVE subtree AS (
+        SELECT id, 0 AS level FROM documents WHERE id = ${rootId}::uuid
+        UNION ALL
+        SELECT d.id, s.level + 1 FROM documents d JOIN subtree s ON d.parent_id = s.id
+        WHERE s.level <= ${MAX_TREE_DEPTH}
+      )
+      SELECT max(level)::int AS height FROM subtree`;
+    return rows[0]?.height ?? 0;
   }
 
   /**

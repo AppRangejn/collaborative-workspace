@@ -138,6 +138,8 @@ describe('moving pages respects restrictions', () => {
     const access = {
       require: vi.fn(({ documentId }: { documentId: string }) => Promise.resolve(documentId === 'page' ? page : target)),
       subtreeIds: vi.fn(() => Promise.resolve(['page', 'page-child'])),
+      depthOf: vi.fn(() => Promise.resolve(1)),
+      subtreeHeight: vi.fn(() => Promise.resolve(1)),
     };
     const tx = {
       $executeRaw: vi.fn(() => Promise.resolve(0)),

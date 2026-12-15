@@ -112,7 +112,12 @@ export class NotificationsProcessor extends WorkerHost {
   }
 
   private async shared(data: DocumentSharedJob): Promise<void> {
-    const title = await this.documentTitle(data.documentId);
+    const [title, recipients] = await Promise.all([
+      this.documentTitle(data.documentId),
+      this.withAccess(data.documentId, [data.userId]),
+    ]);
+    // The share may have been removed (or the page deleted) before the job ran: nothing to announce then.
+    if (recipients.length === 0) return;
     await this.create(
       [
         {
@@ -122,7 +127,7 @@ export class NotificationsProcessor extends WorkerHost {
           documentId: data.documentId,
           actorId: data.actorId,
           payload: { documentTitle: title, level: data.level },
-          dedupeKey: `shared:${data.documentId}:${data.userId}:${data.level}`,
+          dedupeKey: `shared:${data.documentId}:${data.userId}:${data.sharedAt ?? data.level}`,
         },
       ],
       data.correlationId,

@@ -107,7 +107,11 @@ describe('user rows are read without the password hash wherever it is not needed
     );
     const findUnique = vi.fn((_args: { select: Record<string, boolean> }) => Promise.resolve(person));
     const prisma = {
-      documentShare: { findMany, upsert: () => Promise.resolve({ level: 'VIEW', createdAt: new Date() }) },
+      documentShare: {
+        findMany,
+        findUnique: () => Promise.resolve(null),
+        upsert: () => Promise.resolve({ level: 'VIEW', createdAt: new Date(), updatedAt: new Date() }),
+      },
       user: { findUnique },
     };
     const access = { require: () => Promise.resolve({ workspaceId: 'ws-1' }), subtreeIds: () => Promise.resolve(['doc-1']) };

@@ -37,4 +37,9 @@ export interface DocumentSharedJob extends JobBase {
   userId: string;
   actorId: string;
   level: DocumentAccessLevel;
+  /**
+   * When the share got this level (`document_shares.updated_at`, epoch ms): one notification per grant, so sharing
+   * again after an unshare notifies again. Missing on jobs enqueued before this field existed.
+   */
+  sharedAt?: number;
 }

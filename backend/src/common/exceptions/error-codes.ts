@@ -10,6 +10,7 @@ export enum ErrorCode {
   PlanLimitExceeded = 'PLAN_LIMIT_EXCEEDED',
   PlanDowngradeBlocked = 'PLAN_DOWNGRADE_BLOCKED',
   InvalidDocumentMove = 'INVALID_DOCUMENT_MOVE',
+  PageTooDeep = 'PAGE_TOO_DEEP',
   InvitationInvalid = 'INVITATION_INVALID',
   ShareLinkInvalid = 'SHARE_LINK_INVALID',
   AttachmentInvalid = 'ATTACHMENT_INVALID',

@@ -118,8 +118,9 @@ export class AccessTokenService {
 
   private async verifyPayload<T extends JWTPayload>(token: string): Promise<T | null> {
     try {
-      // Pinning the algorithm rejects `alg: none` and any symmetric algorithm confusion.
-      const { payload } = await jwtVerify<T>(token, this.publicKey, { algorithms: [JWT_ALGORITHM] });
+      // Pinning the algorithm rejects `alg: none` and any symmetric algorithm confusion. `exp` is required: jose only
+      // checks it when present, and a token without one must never be accepted as valid forever.
+      const { payload } = await jwtVerify<T>(token, this.publicKey, { algorithms: [JWT_ALGORITHM], requiredClaims: ['exp', 'sub'] });
       return payload;
     } catch {
       return null;

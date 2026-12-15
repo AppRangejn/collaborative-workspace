@@ -61,6 +61,10 @@ export class SharingService {
       throw new AppException(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.Conflict, 'You cannot share a page with yourself');
     }
 
+    const previous = await this.prisma.documentShare.findUnique({
+      where: { documentId_userId: { documentId, userId: user.id } },
+      select: { level: true },
+    });
     const share = await this.prisma.documentShare.upsert({
       where: { documentId_userId: { documentId, userId: user.id } },
       create: { documentId, userId: user.id, level: dto.level, grantedById: actorId },
@@ -68,18 +72,24 @@ export class SharingService {
     });
     // A share applies to the page and all its subpages: live sessions on any of them re-check this user.
     await this.collabBus.publish({ type: 'access-changed', documentIds: await this.access.subtreeIds(documentId), userIds: [user.id] });
-    await this.notifications.add(
-      JOBS.NOTIFY_DOCUMENT_SHARED,
-      {
-        documentId,
-        workspaceId: access.workspaceId,
-        userId: user.id,
-        actorId,
-        level: dto.level,
-        correlationId: this.cls.getId(),
-      },
-      { jobId: jobId('shared', documentId, user.id, dto.level) },
-    );
+    // Notify on a new share or a level change only. The grant time keys the job and the notification, so a repeated
+    // delivery is deduplicated while sharing again later (after an unshare, or with another level) notifies again.
+    if (previous?.level !== dto.level) {
+      const sharedAt = share.updatedAt.getTime();
+      await this.notifications.add(
+        JOBS.NOTIFY_DOCUMENT_SHARED,
+        {
+          documentId,
+          workspaceId: access.workspaceId,
+          userId: user.id,
+          actorId,
+          level: dto.level,
+          sharedAt,
+          correlationId: this.cls.getId(),
+        },
+        { jobId: jobId('shared', documentId, user.id, sharedAt) },
+      );
+    }
     this.logger.log({ event: 'document.shared', documentId, userId: user.id, level: dto.level, actorId });
     return { user: toUserDto(user), level: share.level, createdAt: share.createdAt.toISOString() };
   }

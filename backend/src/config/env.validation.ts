@@ -88,10 +88,6 @@ export class EnvironmentVariables {
   @Min(60)
   JWT_ACCESS_TTL_SECONDS: number;
 
-  @IsString()
-  @MinLength(32)
-  JWT_REFRESH_SECRET: string;
-
   @IsInt()
   @Min(60)
   JWT_REFRESH_TTL_SECONDS: number;
@@ -206,7 +202,6 @@ const isDeployment = (env: EnvironmentVariables): boolean => env.APP_ENV === App
 
 const DEPLOYMENT_SECRETS = [
   'JWT_PRIVATE_KEY',
-  'JWT_REFRESH_SECRET',
   'FRONTEND_REVALIDATE_SECRET',
   'INTERNAL_API_SECRET',
   'BILLING_WEBHOOK_SECRET',
@@ -226,7 +221,7 @@ export function insecureDeploymentSecrets(env: EnvironmentVariables): string[] {
     }
   }
   // One secret per purpose: leaking the revalidation secret must not also open the throttling bypass or billing.
-  const shared = ['FRONTEND_REVALIDATE_SECRET', 'INTERNAL_API_SECRET', 'BILLING_WEBHOOK_SECRET', 'JWT_REFRESH_SECRET'] as const;
+  const shared = ['FRONTEND_REVALIDATE_SECRET', 'INTERNAL_API_SECRET', 'BILLING_WEBHOOK_SECRET'] as const;
   for (const [index, name] of shared.entries()) {
     for (const other of shared.slice(index + 1)) {
       if (env[name] === env[other]) problems.push(`${name}: must not be reused as ${other} on ${env.APP_ENV}`);

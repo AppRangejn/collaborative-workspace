@@ -25,6 +25,7 @@ const MESSAGES: Readonly<Record<string, string>> = {
   NOT_FOUND: 'This page does not exist or you no longer have access to it.',
   PLAN_LIMIT_EXCEEDED: 'Your plan limit has been reached. Upgrade the workspace to continue.',
   INVALID_DOCUMENT_MOVE: 'A page cannot be moved inside itself.',
+  PAGE_TOO_DEEP: 'Pages cannot be nested this deep. Move the page to a higher level.',
   INVITATION_INVALID: 'This invitation is invalid, expired or addressed to another email.',
   SHARE_LINK_INVALID: 'This link is invalid or has expired.',
   ATTACHMENT_INVALID: 'The file could not be attached.',

@@ -56,7 +56,8 @@ After pulling these changes, update your local `.env` / `.env.test` from `.env.e
 contains a development key pair; staging and production refuse to start with it, with any value from the examples
 (`dev-…`, `change-me`, `minioadmin`, `<…>` placeholders), with a private key that does not match the public key, or
 when one secret is reused for two purposes (`INTERNAL_API_SECRET`, `FRONTEND_REVALIDATE_SECRET`,
-`BILLING_WEBHOOK_SECRET`, `JWT_REFRESH_SECRET`).
+`BILLING_WEBHOOK_SECRET`). Refresh tokens need no secret: they are random opaque values stored only as SHA-256
+hashes.
 
 Optional variables: `INTERNAL_BIND_ADDRESS` (host address for Postgres, Redis, the API and the MinIO console,
 default `127.0.0.1`), `DATABASE_POOL_SIZE` (Postgres pool per process, default 10), `POSTGRES_SHARED_BUFFERS`,
@@ -201,6 +202,11 @@ titles of hidden pages never leak. `GET /documents/:id/mention-candidates` offer
 and only to callers whose own access is a membership or a direct share: someone holding just a share link gets an
 empty list, so the link does not reveal the workspace's members. Search skips resolving the whole tree when nothing
 can be hidden from the user (Owner/Admin, or a workspace without restricted pages, checked with a partial index).
+
+Pages can be nested at most 64 levels deep (`MAX_PAGE_DEPTH`): creating or moving a page past that answers 422
+`PAGE_TOO_DEEP`, counting the whole subtree that moves along. The recursive queries above stop at 256 levels to
+survive a corrupted tree; the depth limit keeps every real tree well inside that bound, so the ancestor walk always
+reaches the root and a restriction set high up is never cut off.
 
 With no access at all the API answers 404, so it does not even confirm the document exists; with insufficient access
 (a Viewer trying to edit) the answer is 403. The collab gateway uses the same logic and simply ignores updates from

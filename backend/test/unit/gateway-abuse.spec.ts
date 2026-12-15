@@ -244,7 +244,6 @@ describe('deployment secrets', () => {
   const developmentSecrets = {
     JWT_PRIVATE_KEY: 'MC4CAQAwBQYDK2VwBCIEII2JFNd4yJFLRfmI5dEviHmCNvAPPn+xazPFAo8blZH2',
     JWT_PUBLIC_KEY: 'MCowBQYDK2VwAyEAbSE5mAoYqRIBqkkytVisWMHQ6UDbdm21jP10mxcVMrs=',
-    JWT_REFRESH_SECRET: 'dev-refresh-secret-change-me-0123456789abcdef',
     FRONTEND_REVALIDATE_SECRET: 'dev-revalidate-secret-change-me',
     INTERNAL_API_SECRET: 'dev-internal-api-secret-change-me',
     BILLING_WEBHOOK_SECRET: 'dev-billing-webhook-secret',
@@ -255,7 +254,6 @@ describe('deployment secrets', () => {
   const realSecrets = {
     JWT_PRIVATE_KEY: keys.privateKey,
     JWT_PUBLIC_KEY: keys.publicKey,
-    JWT_REFRESH_SECRET: strong('r'),
     FRONTEND_REVALIDATE_SECRET: strong('v'),
     INTERNAL_API_SECRET: strong('i'),
     BILLING_WEBHOOK_SECRET: strong('b'),
