@@ -46,7 +46,25 @@ export async function createPage(actor: Actor, title: string): Promise<string> {
   await expect(actor.page.getByText('Saved')).toBeVisible();
   const titleInput = actor.page.getByRole('textbox', { name: 'Page title' });
   await titleInput.fill(title);
-  return actor.page.url().split('/d/')[1] as string;
+  const documentId = actor.page.url().split('/d/')[1] as string;
+  // The tree title is a server-side projection of the Yjs title, rebuilt by a debounced
+  // background job. Wait until it lands, otherwise anyone who loads the tree right after
+  // (e.g. an invited member) sees "Untitled" and the tree never refreshes on its own.
+  await expect
+    .poll(
+      async () => {
+        const response = await actor.page.request.get('/api/proxy/workspaces/' + workspaceIdOf(actor.page) + '/documents/tree');
+        const nodes = (await response.json()) as Array<{ id: string; title: string }>;
+        return nodes.find((node) => node.id === documentId)?.title;
+      },
+      { timeout: 30_000 },
+    )
+    .toBe(title);
+  return documentId;
+}
+
+function workspaceIdOf(page: Page): string {
+  return /\/w\/([0-9a-f-]{36})/.exec(page.url())?.[1] as string;
 }
 
 export function editor(page: Page) {
