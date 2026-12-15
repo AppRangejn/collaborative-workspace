@@ -46,7 +46,7 @@ describe('performance fixes', () => {
     const url = `${stack.apiUrl}/api/v1/public/pages/${slug}`;
     const address = `198.51.100.${Math.floor(Math.random() * 200) + 1}`;
     const requests = THROTTLE.DEFAULT.limit + 20;
-    const secret = process.env.FRONTEND_REVALIDATE_SECRET ?? '';
+    const secret = process.env.INTERNAL_API_SECRET ?? '';
 
     const internal = await statusesOf(url, requests, { 'x-forwarded-for': address, [INTERNAL_SECRET_HEADER]: secret });
     expect(internal.get(200)).toBe(requests);

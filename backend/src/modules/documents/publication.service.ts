@@ -10,6 +10,7 @@ import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { readThroughVersionedCache } from '../../infrastructure/redis/versioned-cache.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
+import { DocumentProjectionService } from '../collab-gateway/persistence/document-projection.service.js';
 import { DocumentAccessService } from './access/document-access.service.js';
 import { sanitizeBlocks } from './content/sanitize.js';
 import { summarize } from './content/ydoc-content.js';
@@ -27,6 +28,7 @@ export class PublicationService {
     private readonly access: DocumentAccessService,
     private readonly collabBus: CollabBusService,
     private readonly notifier: ContentChangeNotifier,
+    private readonly projection: DocumentProjectionService,
     @Inject(REDIS_CACHE) private readonly redis: Redis,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
   ) {}
@@ -34,6 +36,10 @@ export class PublicationService {
   async publish(userId: string, documentId: string): Promise<PublicationInfoDto> {
     const access = await this.access.require({ userId, documentId }, 'manage');
     const flushOutcome = await this.collabBus.requestFlush(documentId);
+    // The flush only appends to the update log; `content_blocks` is rebuilt by a debounced background job. Publishing
+    // is a rare, explicit action, so project inline: otherwise the first public read can see a stale (or empty) page.
+    // The projection is idempotent and takes the per-document lock, so it is safe next to the background job.
+    await this.projection.project(documentId);
 
     const document = await this.prisma.document.findUniqueOrThrow({
       where: { id: documentId },
@@ -42,9 +48,7 @@ export class PublicationService {
     const publication = document.publication ?? (await this.createPublication(documentId, document.title, userId));
 
     await Promise.all([
-      // Edits flushed just above reach the projection in the background; when it changes, the projection job
-      // revalidates the page again, so the page converges to the latest content.
-      this.notifier.enqueueProjection(documentId, { immediate: true }),
+      // Content was projected inline above; later edits converge through the regular projection job.
       this.notifier.enqueueRevalidation(documentId, publication.slug, { immediate: true }),
       this.notifier.invalidateTree(access.workspaceId),
     ]);
