@@ -92,7 +92,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - run: npm run build
       - name: Start web
-        run: nohup node --env-file=../.env.test .next/standalone/server.js > ../web.log 2>&1 &
+        run: nohup node --require ./server/client-ip.cjs --env-file=../.env.test .next/standalone/server.js > ../web.log 2>&1 &
       - name: Wait for services
         run: |
           for url in http://localhost:4000/health http://localhost:3000/login; do

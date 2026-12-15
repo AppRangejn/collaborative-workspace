@@ -15,6 +15,7 @@ import {
   validateSync,
 } from 'class-validator';
 import { AppEnv } from './app-env.js';
+import { keyPairMatches, loadPrivateKey, loadPublicKey, publicKeyFingerprint } from '../common/utils/jwt-keys.util.js';
 
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace'] as const;
 
@@ -72,9 +73,16 @@ export class EnvironmentVariables {
   @IsBooleanString()
   QUEUE_WORKERS_ENABLED?: string;
 
+  // Ed25519 public key (base64 SPKI DER or PEM): every process verifies tokens with it.
   @IsString()
-  @MinLength(32)
-  JWT_ACCESS_SECRET: string;
+  @IsNotEmpty()
+  JWT_PUBLIC_KEY: string;
+
+  // Ed25519 private key (base64 PKCS#8 DER or PEM): only the API process signs tokens and gets it.
+  @IsOptional()
+  @IsString()
+  @IsNotEmpty()
+  JWT_PRIVATE_KEY?: string;
 
   @IsInt()
   @Min(60)
@@ -121,6 +129,11 @@ export class EnvironmentVariables {
   @MinLength(16)
   FRONTEND_REVALIDATE_SECRET: string;
 
+  // Shared by Next.js server-side calls and the API: lets internal calls skip per-IP throttling.
+  @IsString()
+  @MinLength(16)
+  INTERNAL_API_SECRET: string;
+
   @IsString()
   @MinLength(16)
   BILLING_WEBHOOK_SECRET: string;
@@ -153,6 +166,7 @@ export function validateEnv(
 
   const details = [
     ...errors.map((e) => `${e.property}: ${Object.values(e.constraints ?? {}).join(', ')}`),
+    ...(errors.length === 0 ? invalidJwtKeys(validated) : []),
     ...insecureDeploymentSecrets(validated),
   ];
   if (details.length > 0) {
@@ -161,10 +175,40 @@ export function validateEnv(
   return validated;
 }
 
+/** Public half of the development key pair committed in `.env.example`; it must never be trusted outside dev/test. */
+export const DEVELOPMENT_JWT_PUBLIC_KEY = 'MCowBQYDK2VwAyEAbSE5mAoYqRIBqkkytVisWMHQ6UDbdm21jP10mxcVMrs=';
+
+export function invalidJwtKeys(env: EnvironmentVariables): string[] {
+  const problems: string[] = [];
+  let publicKey;
+  try {
+    publicKey = loadPublicKey(env.JWT_PUBLIC_KEY);
+  } catch (error) {
+    problems.push(`JWT_PUBLIC_KEY: ${(error as Error).message}`);
+  }
+  if (env.JWT_PRIVATE_KEY) {
+    try {
+      const privateKey = loadPrivateKey(env.JWT_PRIVATE_KEY);
+      if (publicKey && !keyPairMatches(privateKey, publicKey)) {
+        problems.push('JWT_PRIVATE_KEY: does not match JWT_PUBLIC_KEY');
+      }
+    } catch (error) {
+      problems.push(`JWT_PRIVATE_KEY: ${(error as Error).message}`);
+    }
+  }
+  if (publicKey && publicKeyFingerprint(publicKey) === DEVELOPMENT_JWT_PUBLIC_KEY && isDeployment(env)) {
+    problems.push(`JWT_PUBLIC_KEY: the development key pair from .env.example must be replaced on ${env.APP_ENV}`);
+  }
+  return problems;
+}
+
+const isDeployment = (env: EnvironmentVariables): boolean => env.APP_ENV === AppEnv.Staging || env.APP_ENV === AppEnv.Production;
+
 const DEPLOYMENT_SECRETS = [
-  'JWT_ACCESS_SECRET',
+  'JWT_PRIVATE_KEY',
   'JWT_REFRESH_SECRET',
   'FRONTEND_REVALIDATE_SECRET',
+  'INTERNAL_API_SECRET',
   'BILLING_WEBHOOK_SECRET',
   'S3_SECRET_KEY',
   'METRICS_TOKEN',
@@ -173,7 +217,7 @@ const DEPLOYMENT_SECRETS = [
 const DEVELOPMENT_SECRET_MARKERS = ['change-me', 'minioadmin', '<'];
 
 export function insecureDeploymentSecrets(env: EnvironmentVariables): string[] {
-  if (env.APP_ENV !== AppEnv.Staging && env.APP_ENV !== AppEnv.Production) return [];
+  if (!isDeployment(env)) return [];
   const problems: string[] = [];
   for (const name of DEPLOYMENT_SECRETS) {
     const value = env[name]?.toLowerCase() ?? '';
@@ -181,8 +225,12 @@ export function insecureDeploymentSecrets(env: EnvironmentVariables): string[] {
       problems.push(`${name}: the development or template value must be replaced on ${env.APP_ENV}`);
     }
   }
-  if (env.JWT_ACCESS_SECRET === env.FRONTEND_REVALIDATE_SECRET || env.JWT_ACCESS_SECRET === env.BILLING_WEBHOOK_SECRET) {
-    problems.push(`JWT_ACCESS_SECRET: must not be reused as another secret on ${env.APP_ENV}`);
+  // One secret per purpose: leaking the revalidation secret must not also open the throttling bypass or billing.
+  const shared = ['FRONTEND_REVALIDATE_SECRET', 'INTERNAL_API_SECRET', 'BILLING_WEBHOOK_SECRET', 'JWT_REFRESH_SECRET'] as const;
+  for (const [index, name] of shared.entries()) {
+    for (const other of shared.slice(index + 1)) {
+      if (env[name] === env[other]) problems.push(`${name}: must not be reused as ${other} on ${env.APP_ENV}`);
+    }
   }
   return problems;
 }

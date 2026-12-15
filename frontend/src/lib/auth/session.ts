@@ -2,6 +2,7 @@ import 'server-only';
 import { cookies, headers } from 'next/headers';
 import { ACCESS_COOKIE, CORRELATION_HEADER, REFRESH_COOKIE, sessionCookies, type IssuedTokens } from './cookies';
 import { serverConfig } from '../config';
+import { isValidCorrelationId } from './correlation-id';
 
 export async function readAccessToken(): Promise<string | undefined> {
   return (await cookies()).get(ACCESS_COOKIE)?.value;
@@ -28,7 +29,7 @@ export async function forwardedRequestHeaders(): Promise<Record<string, string>>
   const incoming = await headers();
   const result: Record<string, string> = {};
   const correlationId = incoming.get(CORRELATION_HEADER);
-  if (correlationId) result[CORRELATION_HEADER] = correlationId;
+  if (isValidCorrelationId(correlationId)) result[CORRELATION_HEADER] = correlationId;
   const forwardedFor = incoming.get('x-forwarded-for');
   if (forwardedFor) result['x-forwarded-for'] = forwardedFor;
   const userAgent = incoming.get('user-agent');

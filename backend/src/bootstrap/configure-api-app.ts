@@ -5,6 +5,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
 import { Logger } from 'nestjs-pino';
 import { appConfig } from '../config/index.js';
+import { AccessTokenService } from '../modules/auth/tokens/access-token.service.js';
 import {
   API_DEFAULT_VERSION,
   API_PREFIX,
@@ -16,6 +17,8 @@ import {
 
 export function configureApiApp(app: NestExpressApplication): ConfigType<typeof appConfig> {
   const config = app.get<ConfigType<typeof appConfig>>(appConfig.KEY);
+  // The API is the only process that issues tokens; fail fast instead of returning 500 on the first login.
+  if (!app.get(AccessTokenService).canSign) throw new Error('JWT_PRIVATE_KEY is required for the API process');
 
   app.useLogger(app.get(Logger));
   app.set('trust proxy', config.trustProxy);

@@ -27,8 +27,21 @@ const threadInclude = {
 type CommentRow = Prisma.CommentGetPayload<{ include: typeof commentInclude }>;
 type ThreadRow = Prisma.CommentThreadGetPayload<{ include: typeof threadInclude }>;
 
+// sanitize-html returns HTML: it strips the tags but re-encodes `&`, `<`, `>` and `"` in the remaining text.
+// Comments are stored and rendered as plain text (React escapes on output), so these entities must be decoded
+// once, otherwise "Tom & Jerry" would be shown as "Tom &amp; Jerry". `&amp;` is decoded last on purpose,
+// so a literal "&amp;lt;" in the output becomes "&lt;" and not "<".
+const OUTPUT_ENTITIES: ReadonlyArray<readonly [RegExp, string]> = [
+  [/&lt;/g, '<'],
+  [/&gt;/g, '>'],
+  [/&quot;/g, '"'],
+  [/&#39;/g, "'"],
+  [/&amp;/g, '&'],
+];
+
 export function sanitizeCommentBody(body: string): string {
-  const plain = sanitizeHtml(body, { allowedTags: [], allowedAttributes: {}, disallowedTagsMode: 'discard' });
+  const html = sanitizeHtml(body, { allowedTags: [], allowedAttributes: {}, disallowedTagsMode: 'discard' });
+  const plain = OUTPUT_ENTITIES.reduce((text, [pattern, char]) => text.replace(pattern, char), html);
   return sanitizeText(plain, CONTENT_LIMITS.COMMENT_MAX).trim();
 }
 

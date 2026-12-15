@@ -16,8 +16,9 @@ export const serverConfig = {
   get frontendUrl(): string {
     return required('FRONTEND_URL').replace(/\/$/, '');
   },
-  get revalidateSecret(): string {
-    return required('FRONTEND_REVALIDATE_SECRET');
+  /** Sent as x-internal-secret on server-side API calls; distinct from the revalidation secret. */
+  get internalApiSecret(): string {
+    return required('INTERNAL_API_SECRET');
   },
   get secureCookies(): boolean {
     return this.frontendUrl.startsWith('https://');

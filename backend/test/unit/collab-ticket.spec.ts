@@ -1,14 +1,16 @@
-import { JwtService } from '@nestjs/jwt';
+import { createHmac } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { COLLAB_TICKET_TTL_SECONDS } from '../../src/constants/index.js';
-import { AccessTokenService } from '../../src/modules/auth/tokens/access-token.service.js';
+import { generateTestKeyPair, signRaw, tokenService } from '../support/jwt-keys.js';
 
 const DOC = '0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e5f';
 const OTHER_DOC = '0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e60';
 const user = { id: 'u1', email: 'u1@example.com' };
 
+const keys = generateTestKeyPair();
+
 function service() {
-  return new AccessTokenService(new JwtService(), { accessSecret: 'a'.repeat(32), accessTtlSeconds: 900 } as never);
+  return tokenService(keys);
 }
 
 const decode = (token: string) =>
@@ -58,9 +60,10 @@ describe('collab gateway tickets', () => {
     expect(decode(first.ticket).jti).toMatch(/^[0-9a-f-]{36}$/);
     expect(decode(first.ticket).jti).not.toBe(decode(second.ticket).jti);
 
-    const withoutId = await new JwtService().signAsync(
+    const withoutId = await signRaw(
+      keys.privateKey,
       { sub: user.id, email: user.email, typ: 'collab', doc: DOC, sexp: Math.floor(session.getTime() / 1000) },
-      { secret: 'a'.repeat(32), expiresIn: COLLAB_TICKET_TTL_SECONDS, algorithm: 'HS256' },
+      COLLAB_TICKET_TTL_SECONDS,
     );
     expect(await tokens.verifyCollabTicket(withoutId, DOC)).toBeNull();
   });
@@ -69,5 +72,28 @@ describe('collab gateway tickets', () => {
     const tokens = service();
     const { expiresIn } = await tokens.signCollabTicket(user, DOC, new Date(Date.now() + 10_000));
     expect(expiresIn).toBe(10);
+  });
+
+  it('tokens signed by another key pair are refused', async () => {
+    const foreign = tokenService(generateTestKeyPair());
+    const access = await foreign.sign(user);
+    const { ticket } = await foreign.signCollabTicket(user, DOC, new Date(Date.now() + 600_000));
+    expect(await service().verify(access)).toBeNull();
+    expect(await service().verifyCollabTicket(ticket, DOC)).toBeNull();
+  });
+
+  it('an HS256 token keyed with the public key is refused (no algorithm confusion)', async () => {
+    const encode = (value: object) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const now = Math.floor(Date.now() / 1000);
+    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({ sub: user.id, email: user.email, typ: 'access', exp: now + 900 })}`;
+    const signature = createHmac('sha256', keys.publicKey).update(unsigned).digest('base64url');
+    expect(await service().verify(`${unsigned}.${signature}`)).toBeNull();
+  });
+
+  it('a process with only the public key verifies tokens but cannot issue them', async () => {
+    const verifier = tokenService({ publicKey: keys.publicKey });
+    expect(verifier.canSign).toBe(false);
+    expect(await verifier.verify(await service().sign(user))).toEqual(user);
+    expect(() => verifier.sign(user)).toThrow(/JWT_PRIVATE_KEY/);
   });
 });

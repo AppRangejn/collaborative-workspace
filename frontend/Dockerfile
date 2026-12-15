@@ -18,6 +18,8 @@ ENV NODE_ENV=production \
     PORT=3000
 COPY --from=build --chown=node:node /app/.next/standalone ./
 COPY --from=build --chown=node:node /app/.next/static ./.next/static
+COPY --from=build --chown=node:node /app/server/client-ip.cjs ./client-ip.cjs
 USER node
 EXPOSE 3000
-CMD ["node", "server.js"]
+# client-ip.cjs normalizes x-forwarded-for before Next.js sees the request (see the file header).
+CMD ["node", "--require", "./client-ip.cjs", "server.js"]

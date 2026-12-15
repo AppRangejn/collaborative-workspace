@@ -1,5 +1,6 @@
 import type { IssuedTokens } from './cookies';
 import { CORRELATION_HEADER } from './cookies';
+import { isValidCorrelationId } from './correlation-id';
 
 export async function refreshSession(
   apiUrl: string,
@@ -7,7 +8,7 @@ export async function refreshSession(
   forwarded: { correlationId?: string; userAgent?: string | null; forwardedFor?: string | null },
 ): Promise<IssuedTokens | null> {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (forwarded.correlationId) headers[CORRELATION_HEADER] = forwarded.correlationId;
+  if (isValidCorrelationId(forwarded.correlationId)) headers[CORRELATION_HEADER] = forwarded.correlationId;
   if (forwarded.userAgent) headers['user-agent'] = forwarded.userAgent;
   if (forwarded.forwardedFor) headers['x-forwarded-for'] = forwarded.forwardedFor;
   try {

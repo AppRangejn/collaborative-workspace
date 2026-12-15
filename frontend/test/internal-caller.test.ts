@@ -18,7 +18,8 @@ describe('server-side calls to public API endpoints identify the Next server', (
   const fetchMock = vi.fn<typeof fetch>();
 
   beforeEach(() => {
-    vi.stubEnv('FRONTEND_REVALIDATE_SECRET', SECRET);
+    vi.stubEnv('INTERNAL_API_SECRET', SECRET);
+    vi.stubEnv('FRONTEND_REVALIDATE_SECRET', 'revalidate-secret-is-not-sent');
     vi.stubEnv('API_INTERNAL_URL', 'http://api.internal:4000');
     vi.stubGlobal('fetch', fetchMock);
     fetchMock.mockReset();

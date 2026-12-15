@@ -15,7 +15,7 @@ import { trackByUser } from './throttle-trackers.js';
       useFactory: (redis: Redis, frontend: ConfigType<typeof frontendConfig>) => ({
         throttlers: [{ name: 'default', ...THROTTLE.DEFAULT }],
         getTracker: trackByUser,
-        skipIf: (context: ExecutionContext) => skipThrottleForInternalCaller(context, frontend.revalidateSecret),
+        skipIf: (context: ExecutionContext) => skipThrottleForInternalCaller(context, frontend.internalApiSecret),
         storage: new RedisThrottlerStorage(redis),
       }),
     }),

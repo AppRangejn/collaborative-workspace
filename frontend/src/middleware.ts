@@ -6,9 +6,11 @@ import {
   REFRESH_COOKIE,
   sessionCookies,
 } from './lib/auth/cookies';
+import { resolveCorrelationId } from './lib/auth/correlation-id';
 import { verifyAccessToken } from './lib/auth/jwt';
 import { refreshSession } from './lib/auth/refresh';
-import { isGuestOnlyPath, isPublicPath, isValidPublicPagePath, safeNextPath } from './lib/auth/routes';
+import { isGuestOnlyPath, isPublicPath, isValidPublicPagePath, publicPageSlug, safeNextPath } from './lib/auth/routes';
+import { publicPageExists } from './lib/content/public-page-exists';
 
 function withCookieHeader(request: NextRequest, overrides: Record<string, string | null>): Headers {
   const headers = new Headers(request.headers);
@@ -27,6 +29,10 @@ function continueWithCorrelation(request: NextRequest, correlationId: string): N
   return NextResponse.next({ request: { headers } });
 }
 
+function notFound(request: NextRequest): NextResponse {
+  return NextResponse.rewrite(new URL('/_not-found', request.url), { status: 404 });
+}
+
 function loginRedirect(request: NextRequest): NextResponse {
   const { pathname, search } = request.nextUrl;
   if (pathname.startsWith('/api/')) {
@@ -42,19 +48,28 @@ function loginRedirect(request: NextRequest): NextResponse {
 
 export async function middleware(request: NextRequest): Promise<NextResponse> {
   const { pathname } = request.nextUrl;
-  const correlationId = request.headers.get(CORRELATION_HEADER) ?? crypto.randomUUID();
-  const secret = process.env.JWT_ACCESS_SECRET;
-  if (!secret) throw new Error('JWT_ACCESS_SECRET is not configured for the edge middleware');
+  // Only a well-formed UUID from the client is kept; the header set here is what every server component,
+  // route handler and API call downstream reads, so this is the single validation point on the frontend.
+  const correlationId = resolveCorrelationId(request.headers.get(CORRELATION_HEADER));
+  const publicKey = process.env.JWT_PUBLIC_KEY;
+  if (!publicKey) throw new Error('JWT_PUBLIC_KEY is not configured for the edge middleware');
   const now = Math.floor(Date.now() / 1000);
 
   const accessToken = request.cookies.get(ACCESS_COOKIE)?.value;
   const refreshToken = request.cookies.get(REFRESH_COOKIE)?.value;
-  const claims = await verifyAccessToken(accessToken, secret, now);
+  const claims = await verifyAccessToken(accessToken, publicKey, now);
   const fresh = claims !== null && claims.exp - now > REFRESH_BEFORE_EXPIRY_SECONDS;
 
   if (isPublicPath(pathname)) {
-    if (!isValidPublicPagePath(pathname)) {
-      return NextResponse.rewrite(new URL('/_not-found', request.url), { status: 404 });
+    if (!isValidPublicPagePath(pathname)) return notFound(request);
+    const slug = publicPageSlug(pathname);
+    if (slug) {
+      const exists = await publicPageExists(slug, {
+        apiUrl: process.env.API_INTERNAL_URL ?? '',
+        internalSecret: process.env.INTERNAL_API_SECRET ?? '',
+        correlationId,
+      });
+      if (exists === false) return notFound(request);
     }
     return continueWithCorrelation(request, correlationId);
   }

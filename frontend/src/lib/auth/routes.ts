@@ -1,8 +1,11 @@
 const PUBLIC_PREFIXES = ['/p/', '/api/revalidate', '/api/public/'];
+// The middleware rewrites unknown public pages to /_not-found, and that rewritten request passes through the
+// middleware again: it must not be treated as a private route (that would redirect to /login instead of a 404).
+const PUBLIC_EXACT = ['/', '/_not-found'];
 const GUEST_ONLY = ['/login', '/register'];
 
 export function isPublicPath(pathname: string): boolean {
-  return pathname === '/' || PUBLIC_PREFIXES.some((prefix) => pathname === prefix.replace(/\/$/, '') || pathname.startsWith(prefix));
+  return PUBLIC_EXACT.includes(pathname) || PUBLIC_PREFIXES.some((prefix) => pathname === prefix.replace(/\/$/, '') || pathname.startsWith(prefix));
 }
 
 export function isGuestOnlyPath(pathname: string): boolean {
@@ -38,4 +41,9 @@ const PUBLIC_PAGE = /^\/p\/[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
 export function isValidPublicPagePath(pathname: string): boolean {
   return !pathname.startsWith('/p/') || (pathname.length <= 130 && PUBLIC_PAGE.test(pathname));
+}
+
+/** The slug of a `/p/<slug>` page path, or null for any other public path. */
+export function publicPageSlug(pathname: string): string | null {
+  return PUBLIC_PAGE.test(pathname) ? pathname.slice('/p/'.length) : null;
 }

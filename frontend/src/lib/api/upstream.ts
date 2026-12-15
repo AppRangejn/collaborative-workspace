@@ -3,7 +3,13 @@ import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
 import { serverConfig } from '../config';
 import { ACCESS_COOKIE, CORRELATION_HEADER, REFRESH_COOKIE, SHARE_TOKEN_HEADER, sessionCookies } from '../auth/cookies';
+import { isValidCorrelationId } from '../auth/correlation-id';
 import { refreshSession } from '../auth/refresh';
+
+const correlationIdOf = (headers: Headers): string | undefined => {
+  const value = headers.get(CORRELATION_HEADER);
+  return isValidCorrelationId(value) ? value : undefined;
+};
 
 const FORWARDED_RESPONSE_HEADERS = ['content-type', 'location', CORRELATION_HEADER];
 
@@ -21,10 +27,13 @@ function upstreamHeaders(input: UpstreamRequest, accessToken: string | undefined
   const headers = new Headers();
   if (accessToken) headers.set('authorization', `Bearer ${accessToken}`);
   if (input.contentType) headers.set('content-type', input.contentType);
-  for (const name of [CORRELATION_HEADER, SHARE_TOKEN_HEADER, 'user-agent', 'x-forwarded-for']) {
+  // x-forwarded-for was already reduced to the verified client address by server/client-ip.cjs.
+  for (const name of [SHARE_TOKEN_HEADER, 'user-agent', 'x-forwarded-for']) {
     const value = input.incoming.get(name);
     if (value) headers.set(name, value);
   }
+  const correlationId = input.incoming.get(CORRELATION_HEADER);
+  if (isValidCorrelationId(correlationId)) headers.set(CORRELATION_HEADER, correlationId);
   return headers;
 }
 
@@ -56,7 +65,7 @@ export async function callUpstream(input: UpstreamRequest): Promise<NextResponse
   let renewed: Awaited<ReturnType<typeof refreshSession>> = null;
   if (upstream.status === 401 && refreshToken) {
     renewed = await refreshSession(serverConfig.apiUrl, refreshToken, {
-      correlationId: input.incoming.get(CORRELATION_HEADER) ?? undefined,
+      correlationId: correlationIdOf(input.incoming),
       userAgent: input.incoming.get('user-agent'),
       forwardedFor: input.incoming.get('x-forwarded-for'),
     });
