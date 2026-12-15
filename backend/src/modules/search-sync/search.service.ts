@@ -24,11 +24,15 @@ export class SearchService {
   async search(userId: string, workspaceId: string, query: SearchQueryDto): Promise<SearchResultDto[]> {
     // The same resolver as the tree: restrictions and shares inherited from ancestor pages apply to results.
     const access = await this.access.workspacePermissions(userId, workspaceId);
-    const visibleIds = [...access.permissions].filter(([, permissions]) => permissions.canView).map(([id]) => id);
-    if (access.workspaceRole === null && visibleIds.length === 0) throw new NotFoundAppException('Workspace');
+    // With `seesEverything` the permission map may be empty (the tree is not read at all), so it is not consulted.
+    const visibleIds = access.seesEverything
+      ? []
+      : [...access.permissions].filter(([, permissions]) => permissions.canView).map(([id]) => id);
+    const seesNothing = !access.seesEverything && visibleIds.length === 0;
+    if (access.workspaceRole === null && seesNothing) throw new NotFoundAppException('Workspace');
 
     const terms = searchTerms(query.q);
-    if (terms.length === 0 || visibleIds.length === 0) return [];
+    if (terms.length === 0 || seesNothing) return [];
 
     // Every word must match, as a prefix in the full-text index or as a similar word (pg_trgm word_similarity,
     // `<%`, served by the trigram GIN index on search_text). Both sides are unaccented.

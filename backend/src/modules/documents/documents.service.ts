@@ -14,7 +14,7 @@ import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { WorkspaceAccessService } from '../workspaces/access/workspace-access.service.js';
 import { DocumentAccessService, ResolvedDocumentAccess } from './access/document-access.service.js';
-import { DocumentPermissions, stricterCap } from './access/permissions.js';
+import { DocumentPermissions, maxLevel, stricterCap } from './access/permissions.js';
 import {
   CreateDocumentDto,
   DocumentDto,
@@ -337,14 +337,14 @@ export class DocumentsService {
     const access = await this.access.require({ userId, documentId }, 'manage', { includeDeleted: true });
     if (!access.deleted) return this.get(userId, documentId);
 
-    const ids = await this.prisma.$transaction(async (tx) => {
+    const { ids, detached } = await this.prisma.$transaction(async (tx) => {
       await this.planLimits.lockPlan(tx, access.workspaceId);
       await this.lockTree(tx, access.workspaceId);
       const document = await tx.document.findUniqueOrThrow({
         where: { id: documentId },
-        select: { parentId: true, deletedAt: true },
+        select: { parentId: true, deletedAt: true, memberAccess: true },
       });
-      if (!document.deletedAt) return [];
+      if (!document.deletedAt) return { ids: [], detached: false };
       const parentActive = document.parentId
         ? await tx.document.count({ where: { id: document.parentId, deletedAt: null } })
         : 1;
@@ -356,8 +356,10 @@ export class DocumentsService {
       const restoring = batch.map((d) => d.id);
       await this.planLimits.assertCanCreateDocument(tx, access.workspaceId, restoring.length);
       await tx.document.updateMany({ where: { id: { in: restoring } }, data: { deletedAt: null } });
-      if (!parentActive) await tx.document.update({ where: { id: documentId }, data: { parentId: null } });
-      return restoring;
+      if (!parentActive && document.parentId) {
+        await this.detachKeepingAccess(tx, documentId, document.parentId, document.memberAccess);
+      }
+      return { ids: restoring, detached: !parentActive };
     });
 
     const publications = await this.prisma.documentPublication.findMany({
@@ -368,8 +370,9 @@ export class DocumentsService {
       this.notifier.invalidateTree(access.workspaceId),
       ...ids.map((id) => this.notifier.enqueueIndex(id)),
       ...publications.map((p) => this.notifier.enqueueRevalidation(p.documentId, p.slug, { immediate: true })),
+      ...(detached ? [this.collabBus.publish({ type: 'access-changed', documentIds: ids })] : []),
     ]);
-    this.logger.log({ event: 'document.restored', documentId, userId });
+    this.logger.log({ event: 'document.restored', documentId, detached, userId });
     return this.get(userId, documentId);
   }
 
@@ -399,6 +402,42 @@ export class DocumentsService {
 
   private async lockTree(tx: Tx, workspaceId: string): Promise<void> {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${workspaceId}, 0))`;
+  }
+
+  /**
+   * Moves a restored page to the root because its parent is still in the trash, without changing who can access
+   * it: the restriction and the direct shares it inherited from its (deleted) ancestors are copied onto the page.
+   * Otherwise detaching would silently drop an inherited `member_access` cap, and any editor allowed to restore
+   * the page could open restricted content to the whole workspace (the bypass `move` forbids for non-admins).
+   * Copying the shares keeps the people the ancestors were shared with, including the restorer, able to open it.
+   */
+  private async detachKeepingAccess(
+    tx: Tx,
+    documentId: string,
+    parentId: string,
+    ownMemberAccess: PageMemberAccess | null,
+  ): Promise<void> {
+    const inherited = await this.access.inheritedFrom(parentId, tx);
+    await tx.document.update({
+      where: { id: documentId },
+      data: { parentId: null, memberAccess: stricterCap(inherited.memberCap, ownMemberAccess) },
+    });
+    if (inherited.shares.size === 0) return;
+    const existing = await tx.documentShare.findMany({
+      where: { documentId, userId: { in: [...inherited.shares.keys()] } },
+      select: { userId: true, level: true },
+    });
+    const current = new Map(existing.map((share) => [share.userId, share.level]));
+    const missing = [...inherited.shares].filter(([userId]) => !current.has(userId));
+    if (missing.length > 0) {
+      await tx.documentShare.createMany({ data: missing.map(([userId, level]) => ({ documentId, userId, level })) });
+    }
+    for (const [userId, level] of inherited.shares) {
+      const own = current.get(userId);
+      if (own && maxLevel(own, level) !== own) {
+        await tx.documentShare.update({ where: { documentId_userId: { documentId, userId } }, data: { level } });
+      }
+    }
   }
 
   private async requireActiveParent(tx: Tx, workspaceId: string, parentId: string): Promise<void> {

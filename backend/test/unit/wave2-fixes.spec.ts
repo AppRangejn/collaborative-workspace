@@ -8,6 +8,9 @@ import {
   DEBOUNCE_RELEASE_MARGIN_MS,
   DOCUMENT_PROJECTION_DEBOUNCE_MS,
   JOBS,
+  UNPROJECTED_GRACE_MS,
+  UNPROJECTED_SWEEP_BATCH,
+  UNPROJECTED_SWEEP_EVERY_MS,
   WS_CLOSE,
   YDOC_FIELDS,
 } from '../../src/constants/index.js';
@@ -16,6 +19,7 @@ import type { PrismaService } from '../../src/infrastructure/prisma/prisma.servi
 import type { CollabEvent } from '../../src/modules/collab-gateway/bus/collab-events.js';
 import { CollabSessionService } from '../../src/modules/collab-gateway/collab-session.service.js';
 import { ContentChangeNotifier } from '../../src/modules/collab-gateway/persistence/content-change.notifier.js';
+import { DocumentProjectionService } from '../../src/modules/collab-gateway/persistence/document-projection.service.js';
 import { DocumentVersionsService } from '../../src/modules/collab-gateway/persistence/document-versions.service.js';
 import { decodeSnapshotState, encodeSnapshotState } from '../../src/modules/collab-gateway/persistence/snapshot-codec.js';
 import { DocumentCompactionProcessor } from '../../src/modules/documents/document-compaction.processor.js';
@@ -55,15 +59,28 @@ describe('version snapshots are stored with zstd', () => {
 });
 
 describe('projection and compaction run as background jobs', () => {
-  const job = (documentId: string) => ({ data: { documentId, correlationId: 'c-1' } }) as never;
+  const job = (documentId: string, retry: { attemptsMade?: number; stalledCounter?: number } = {}) =>
+    ({
+      name: JOBS.PROJECT_DOCUMENT,
+      data: { documentId, correlationId: 'c-1' },
+      attemptsMade: retry.attemptsMade ?? 0,
+      stalledCounter: retry.stalledCounter ?? 0,
+    }) as never;
 
   function projection(result: object | null, compactionThreshold = 100) {
-    const store = { project: vi.fn(() => Promise.resolve(result)), compactionThreshold };
+    const store = {
+      project: vi.fn(() => Promise.resolve(result)),
+      unprojectedDocuments: vi.fn(() => Promise.resolve(['doc-a', 'doc-b'])),
+      compactionThreshold,
+    };
     const notifier = {
       contentChanged: vi.fn(() => Promise.resolve()),
       enqueueCompaction: vi.fn(() => Promise.resolve()),
+      enqueueProjection: vi.fn(() => Promise.resolve()),
     };
-    return { processor: new DocumentProjectionProcessor(store as never, notifier as never), store, notifier };
+    const service = new DocumentProjectionService(store as never, notifier as never);
+    const queue = { upsertJobScheduler: vi.fn(() => Promise.resolve()) };
+    return { processor: new DocumentProjectionProcessor(service, queue as never), service, store, notifier, queue };
   }
 
   const result = (overrides: object = {}) => ({
@@ -88,6 +105,34 @@ describe('projection and compaction run as background jobs', () => {
     const { processor, notifier } = projection(result({ contentChanged: false, titleChanged: false }));
     await processor.process(job('doc-1'));
     expect(notifier.contentChanged).not.toHaveBeenCalled();
+  });
+
+  it('a retried job fans out again: the failed attempt may have committed the projection first', async () => {
+    for (const retry of [{ attemptsMade: 1 }, { stalledCounter: 1 }]) {
+      const { processor, notifier } = projection(result({ contentChanged: false, titleChanged: false }));
+      await processor.process(job('doc-1', retry));
+      expect(notifier.contentChanged).toHaveBeenCalledWith('doc-1', 'ws-1', { treeChanged: true, publicationSlug: 'notes-abc' });
+    }
+  });
+
+  it('a version saved through the projection service fans out the change it projected', async () => {
+    const { service, notifier } = projection(result({ titleChanged: false }));
+    await service.project('doc-1');
+    expect(notifier.contentChanged).toHaveBeenCalledWith('doc-1', 'ws-1', { treeChanged: false, publicationSlug: 'notes-abc' });
+  });
+
+  it('the periodic sweep re-enqueues documents whose projection was lost', async () => {
+    const { processor, store, notifier, queue } = projection(null);
+    await processor.onApplicationBootstrap();
+    expect(queue.upsertJobScheduler).toHaveBeenCalledWith(
+      JOBS.SWEEP_UNPROJECTED_UPDATES,
+      { every: UNPROJECTED_SWEEP_EVERY_MS },
+      { name: JOBS.SWEEP_UNPROJECTED_UPDATES },
+    );
+    await processor.process({ name: JOBS.SWEEP_UNPROJECTED_UPDATES, data: {} } as never);
+    expect(store.unprojectedDocuments).toHaveBeenCalledWith(UNPROJECTED_GRACE_MS, UNPROJECTED_SWEEP_BATCH);
+    expect(notifier.enqueueProjection.mock.calls).toEqual([['doc-a'], ['doc-b']]);
+    expect(store.project).not.toHaveBeenCalled();
   });
 
   it('a long update log schedules a compaction job instead of compacting inline', async () => {
@@ -173,7 +218,7 @@ describe('restoring a version locks editing', () => {
       }),
     };
     const notifier = { enqueueProjection: vi.fn(() => Promise.resolve()) };
-    const service = new DocumentVersionsService(prisma as never, store as never, bus as never, notifier as never);
+    const service = new DocumentVersionsService(prisma as never, store as never, bus as never, notifier as never, {} as never);
     return { service, store, bus, notifier, order };
   }
 

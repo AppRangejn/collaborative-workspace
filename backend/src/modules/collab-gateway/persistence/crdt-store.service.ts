@@ -52,6 +52,12 @@ const CRDT_TX_OPTIONS = { maxWait: COLLAB_TX_MAX_WAIT_MS, timeout: COLLAB_TX_TIM
  * - Because appends take no lock, update ids are not committed in id order (id 100 may commit after id 101). The
  *   log is therefore never treated as "complete up to id N": compaction deletes exactly the rows it merged, and a
  *   late row simply stays in the log and is applied on the next load (Yjs updates are idempotent and commutative).
+ *
+ * Projection guarantee: enqueueing the projection job is a separate step after the append, so it can be lost (queue
+ * error, process killed in between, redelivered bytes reported as `stored: false`). Each row therefore carries
+ * `projected_at`, stamped by `project` for the rows it applied. `unprojectedDocuments` lets a periodic sweeper
+ * re-enqueue documents with old unstamped rows, and `compact` only deletes stamped rows, so an unprojected edit
+ * can never disappear into the compacted state without being projected.
  */
 @Injectable()
 export class CrdtStoreService {
@@ -123,11 +129,11 @@ export class CrdtStoreService {
         const content = this.safeExtract(documentId, doc);
         const contentHash = content ? projectionHash(content) : null;
         const contentChanged = content !== null && (contentHash !== before.contentHash || content.title !== before.title);
-        // The author of the newest logged update that carries one; after a compaction the log may be empty, and
-        // the previous value is kept.
-        const editorId = await this.existingUser(tx, updates.findLast((u) => u.editorId !== null)?.editorId ?? null);
         let contentVersion = before.contentVersion;
         if (contentChanged) {
+          // The author of the newest logged update that carries one; after a compaction the log may be empty, and
+          // the previous value is kept. Looked up only when something is written, to keep the lock short.
+          const editorId = await this.existingUser(tx, updates.findLast((u) => u.editorId !== null)?.editorId ?? null);
           const updated = await tx.document.update({
             where: { id: documentId },
             data: {
@@ -141,6 +147,12 @@ export class CrdtStoreService {
             select: { contentVersion: true },
           });
           contentVersion = updated.contentVersion;
+        }
+        // Stamp what this projection has seen (also when extraction failed: retrying the same bytes cannot help, and
+        // the sweeper must not pick them up forever). Rows committed after our read stay unstamped.
+        const unprojected = updates.filter((u) => !u.projectedAt).map((u) => u.id);
+        if (unprojected.length > 0) {
+          await tx.documentUpdate.updateMany({ where: { id: { in: unprojected } }, data: { projectedAt: new Date() } });
         }
         // An edit that leaves the visible content unchanged (typed and undone, formatting toggled back) writes
         // nothing: the document row, its version and `lastEditedById` stay as they are.
@@ -165,7 +177,10 @@ export class CrdtStoreService {
       await this.lockDocument(tx, documentId);
       const { doc, updates } = await this.loadInTransaction(tx, documentId);
       try {
-        const last = updates.at(-1);
+        // Only projected rows leave the log. Unprojected ones are also folded into the state (the doc is built from
+        // every row) but stay in the log until a projection stamps them; re-applying them on load is a no-op.
+        const folded = updates.filter((u) => u.projectedAt);
+        const last = folded.at(-1);
         if (!last) return 0;
         const merged = Buffer.from(Y.encodeStateAsUpdate(doc));
         await tx.documentState.upsert({
@@ -174,13 +189,25 @@ export class CrdtStoreService {
           update: { state: merged, compactedThroughUpdateId: last.id },
         });
         // Delete exactly what was merged: a row with a smaller id that committed after our read is kept.
-        await tx.documentUpdate.deleteMany({ where: { id: { in: updates.map((u) => u.id) } } });
-        this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: updates.length, bytes: merged.length });
-        return updates.length;
+        await tx.documentUpdate.deleteMany({ where: { id: { in: folded.map((u) => u.id) } } });
+        this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: folded.length, bytes: merged.length });
+        return folded.length;
       } finally {
         doc.destroy();
       }
     }, CRDT_TX_OPTIONS);
+  }
+
+  /**
+   * Documents with updates older than `olderThanMs` that no projection has stamped yet (a lost projection job).
+   * Served by the partial index on unstamped rows, which is small because projections stamp rows within seconds.
+   */
+  async unprojectedDocuments(olderThanMs: number, limit: number): Promise<string[]> {
+    const rows = await this.prisma.$queryRaw<{ document_id: string }[]>`
+      SELECT DISTINCT document_id FROM document_updates
+      WHERE projected_at IS NULL AND created_at < now() - make_interval(secs => ${olderThanMs / 1000}::float8)
+      LIMIT ${limit}::int`;
+    return rows.map((row) => row.document_id);
   }
 
   /** Serializes projection and compaction of one document (released automatically at commit/rollback). */
@@ -191,12 +218,12 @@ export class CrdtStoreService {
   private async loadInTransaction(
     tx: Tx,
     documentId: string,
-  ): Promise<{ doc: Y.Doc; updates: { id: bigint; editorId: string | null }[] }> {
+  ): Promise<{ doc: Y.Doc; updates: { id: bigint; editorId: string | null; projectedAt: Date | null }[] }> {
     const state = await tx.documentState.findUnique({ where: { documentId }, select: { state: true } });
     const updates = await tx.documentUpdate.findMany({
       where: { documentId },
       orderBy: { id: 'asc' },
-      select: { id: true, update: true, editorId: true },
+      select: { id: true, update: true, editorId: true, projectedAt: true },
     });
     const doc = docFromState(state?.state ?? new Uint8Array(), updates.map((u) => u.update));
     return { doc, updates };

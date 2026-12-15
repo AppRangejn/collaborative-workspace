@@ -4,6 +4,7 @@ import { QUEUES } from '../../../constants/index.js';
 import { CollabBusModule } from '../bus/collab-bus.module.js';
 import { ContentChangeNotifier } from './content-change.notifier.js';
 import { CrdtStoreService } from './crdt-store.service.js';
+import { DocumentProjectionService } from './document-projection.service.js';
 import { DocumentVersionsService } from './document-versions.service.js';
 
 @Module({
@@ -16,7 +17,7 @@ import { DocumentVersionsService } from './document-versions.service.js';
       { name: QUEUES.DOCUMENT_COMPACTION },
     ),
   ],
-  providers: [CrdtStoreService, ContentChangeNotifier, DocumentVersionsService],
-  exports: [CrdtStoreService, ContentChangeNotifier, DocumentVersionsService, CollabBusModule],
+  providers: [CrdtStoreService, ContentChangeNotifier, DocumentProjectionService, DocumentVersionsService],
+  exports: [CrdtStoreService, ContentChangeNotifier, DocumentProjectionService, DocumentVersionsService, CollabBusModule],
 })
 export class CollabPersistenceModule {}

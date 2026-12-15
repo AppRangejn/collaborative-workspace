@@ -190,12 +190,17 @@ Per page:
   wins. A share therefore opens a private page (and its subpages) to the person it names.
 - The effective level is the highest of: the capped role level, the inherited share and the link. An Editor capped
   below edit on a page cannot share, move or delete it there. Only the Owner and Admins can move a page to a place
-  where its members' access becomes more open.
+  where its members' access becomes more open. The same holds for restoring a page from the trash while its parent
+  stays deleted: the page moves to the root and keeps the restriction and the direct shares it inherited from its
+  deleted ancestors (copied onto it), so restoring never opens it to more people.
 
 `DocumentAccessService` is the single resolver used by every entry point. A single page is resolved with one recursive
 query over its ancestors (REST, the WebSocket, mentions); a whole workspace in one pass over its tree (tree, trash,
 search). The tree hides pages a member cannot view and attaches visible subpages to their nearest visible ancestor, so
-titles of hidden pages never leak. `GET /documents/:id/mention-candidates` offers only people who can view the page.
+titles of hidden pages never leak. `GET /documents/:id/mention-candidates` offers only people who can view the page,
+and only to callers whose own access is a membership or a direct share: someone holding just a share link gets an
+empty list, so the link does not reveal the workspace's members. Search skips resolving the whole tree when nothing
+can be hidden from the user (Owner/Admin, or a workspace without restricted pages, checked with a partial index).
 
 With no access at all the API answers 404, so it does not even confirm the document exists; with insufficient access
 (a Viewer trying to edit) the answer is 403. The collab gateway uses the same logic and simply ignores updates from
@@ -263,9 +268,15 @@ permission checks and the most frequent queries:
    with an older one). Its SHA-256 (`content_hash`) is stored with it; when the new projection has the same hash and
    title (a character typed and deleted), nothing is written, `content_version` does not grow and no indexing or
    revalidation job is queued. If the projection cannot be extracted, the previous one stays; nested lists are walked
-   at most 16 levels deep.
+   at most 16 levels deep. A retried projection job (failed or stalled attempt) always repeats the fan-out, because the
+   earlier attempt may have committed the projection before notifying anyone; saving a version, which projects inline,
+   fans out the same way.
+   The projection stamps the log rows it applied (`document_updates.projected_at`). Enqueueing the job is a separate
+   step after the append and can be lost (queue error, process killed in between), so a sweeper job every 5 minutes
+   re-enqueues documents that still have unstamped rows older than 2 minutes.
 4. When the log reaches 200 rows, the projection job schedules a `document-compaction` job that merges them with the
-   old state into one binary state in `document_states` and deletes exactly the rows it merged. Projection and
+   old state into one binary state in `document_states` and deletes exactly the rows it merged, and only rows a
+   projection has stamped: an unprojected edit stays in the log until it is projected. Projection and
    compaction of one document take the same transaction-scoped advisory lock, so they never interleave. Because
    appends take no lock, update ids may commit out of order; the log is never treated as "complete up to id N", and a
    row committed late simply stays in the log for the next load.

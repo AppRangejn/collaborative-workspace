@@ -112,6 +112,7 @@ describe('CrdtStoreService', () => {
     const session = editingSession();
     session.type('merged');
     await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), null);
+    await ctx.store.project(DOCUMENT_ID);
 
     // Simulate a concurrent append that becomes visible only after compaction read the log: it is inserted with a
     // smaller id than the merged row and must survive the delete.
@@ -130,6 +131,43 @@ describe('CrdtStoreService', () => {
     const loaded = await ctx.store.load(DOCUMENT_ID);
     expect(extractDocumentContent(loaded.doc).text).toContain('late');
     expect(extractDocumentContent(loaded.doc).text).toContain('merged');
+  });
+
+  it('projection stamps the rows it applied, and compaction folds only stamped rows away', async () => {
+    const session = editingSession();
+    session.type('projected');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), null);
+    await ctx.store.project(DOCUMENT_ID);
+    expect(ctx.db.documentUpdate.rows[0]!.projectedAt).toBeInstanceOf(Date);
+
+    // An update whose projection job was lost: it must stay in the log (and be found by the sweeper).
+    session.type('lost projection');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), null);
+    expect(await ctx.store.compact(DOCUMENT_ID)).toBe(1);
+    expect(ctx.db.documentUpdate.rows).toHaveLength(1);
+    expect(ctx.db.documentUpdate.rows[0]!.projectedAt).toBeFalsy();
+
+    const loaded = await ctx.store.load(DOCUMENT_ID);
+    expect(extractDocumentContent(loaded.doc).text).toContain('lost projection');
+    await expect(ctx.store.project(DOCUMENT_ID)).resolves.toMatchObject({ contentChanged: true });
+    expect(ctx.db.document.rows[0]!.contentText).toContain('lost projection');
+    expect(await ctx.store.compact(DOCUMENT_ID)).toBe(1);
+    expect(ctx.db.documentUpdate.rows).toHaveLength(0);
+  });
+
+  it('an unchanged projection does not look up the editor', async () => {
+    const session = editingSession();
+    session.type('same');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), 'user-1');
+    await ctx.store.project(DOCUMENT_ID);
+    let lookups = 0;
+    const findUnique = ctx.db.user.findUnique;
+    ctx.db.user.findUnique = (args) => {
+      lookups += 1;
+      return findUnique(args);
+    };
+    await expect(ctx.store.project(DOCUMENT_ID)).resolves.toMatchObject({ contentChanged: false });
+    expect(lookups).toBe(0);
   });
 
   it('builds the projection from the stored log, so a lagging instance cannot overwrite newer content', async () => {

@@ -109,9 +109,18 @@ export class SharingService {
     return { memberAccess: updated.memberAccess, inheritedMemberAccess: updated.inheritedMemberAccess };
   }
 
-  /** People who can be @mentioned on a page: workspace members and shared users who can actually view it. */
+  /**
+   * People who can be @mentioned on a page: workspace members and shared users who can actually view it.
+   * Only offered to callers whose own access does not come from a share link alone (a workspace membership or a
+   * direct share): the list names the workspace's members, which anyone holding a link must not be able to read.
+   */
   async mentionCandidates(userId: string, documentId: string, shareToken?: string): Promise<UserRefDto[]> {
+    // Checked with the link first, so an inaccessible page still answers 404 like every other document route.
     const access = await this.access.require({ userId, documentId, shareToken }, 'view');
+    if (shareToken) {
+      const direct = await this.access.resolve({ userId, documentId });
+      if (!direct?.permissions.canView) return [];
+    }
     const [members, shared] = await Promise.all([
       this.prisma.workspaceMember.findMany({ where: { workspaceId: access.workspaceId }, select: { userId: true } }),
       this.prisma.documentShare.findMany({ where: { document: { workspaceId: access.workspaceId } }, select: { userId: true } }),

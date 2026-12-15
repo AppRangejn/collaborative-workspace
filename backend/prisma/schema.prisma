@@ -252,6 +252,7 @@ model Document {
   @@unique([id, workspaceId])
   @@index([workspaceId, parentId, position])
   @@index([workspaceId, deletedAt])
+  @@index([workspaceId], map: "documents_restricted_idx", where: raw("member_access IS NOT NULL"))
   @@map("documents")
 }
 
@@ -267,18 +268,21 @@ model DocumentState {
 }
 
 model DocumentUpdate {
-  id         BigInt   @id @default(autoincrement())
-  documentId String   @map("document_id") @db.Uuid
-  update     Bytes
-  updateHash String   @map("update_hash") @db.Char(64)
+  id          BigInt    @id @default(autoincrement())
+  documentId  String    @map("document_id") @db.Uuid
+  update      Bytes
+  updateHash  String    @map("update_hash") @db.Char(64)
   /// Author of the update; the background projection copies the newest one into documents.last_edited_by_id.
-  editorId   String?  @map("editor_id") @db.Uuid
-  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  editorId    String?   @map("editor_id") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  /// Set by the projection job once the update is reflected in title/text/blocks; NULL rows are found by the sweeper.
+  projectedAt DateTime? @map("projected_at") @db.Timestamptz(3)
 
   document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
   @@unique([documentId, updateHash])
   @@index([documentId, id])
+  @@index([createdAt], map: "document_updates_unprojected_idx", where: raw("projected_at IS NULL"))
   @@map("document_updates")
 }
 

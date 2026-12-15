@@ -185,6 +185,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     }
     if (restoreLocked || session.restoringUntil > Date.now()) {
       connection.socket.close(WS_CLOSE.RESTORING, 'A version is being restored');
+      // `getOrLoad` may have just created this session for the refused join: with no connection, `leave` never runs
+      // for it, so arm the idle close here or the Y.Doc and its live marker would stay until the process exits.
+      if (session.connections.size === 0 && !session.idleTimer) this.scheduleIdleClose(session);
       return;
     }
     if (session.idleTimer) {
@@ -473,10 +476,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     session.firstPendingAt = null;
 
     const end = this.metrics.flushDuration.startTimer();
-    let change;
     session.saving = true;
     try {
-      change = await this.flushLimiter.run(() =>
+      await this.flushLimiter.run(() =>
         this.store.append(
           session.documentId,
           Y.mergeUpdates([...updates, ...unconfirmed.map(([, entry]) => entry.update)]),
@@ -513,8 +515,14 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     void this.bus.markLive(session.documentId, true).catch(() => undefined);
 
     try {
-      // Title/text/blocks, search, tree and public pages are derived in a debounced background job.
-      if (change.stored) await this.notifier.enqueueProjection(session.documentId);
+      // Title/text/blocks, search, tree and public pages are derived in a debounced background job. Enqueued even
+      // for `stored: false`: a redelivered update may come from an instance that died before its own enqueue. If
+      // this enqueue is lost too, the periodic sweeper finds the unprojected rows (see CrdtStoreService).
+      await this.notifier.enqueueProjection(session.documentId);
+    } catch (error) {
+      this.logger.error({ event: 'collab.enqueue_projection_failed', documentId: session.documentId, error: String(error) });
+    }
+    try {
       await this.maybeSnapshot(session);
     } catch (error) {
       this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });

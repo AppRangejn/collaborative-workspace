@@ -15,6 +15,7 @@ import { docFromState, extractDocumentContent } from '../../documents/content/yd
 import { CollabBusService } from '../bus/collab-bus.service.js';
 import { ContentChangeNotifier } from './content-change.notifier.js';
 import { CrdtStoreService } from './crdt-store.service.js';
+import { DocumentProjectionService } from './document-projection.service.js';
 import { decodeSnapshotState, encodeSnapshotState } from './snapshot-codec.js';
 
 export interface SnapshotSummary {
@@ -76,6 +77,7 @@ export class DocumentVersionsService {
     private readonly store: CrdtStoreService,
     private readonly bus: CollabBusService,
     private readonly notifier: ContentChangeNotifier,
+    private readonly projection: DocumentProjectionService,
   ) {}
 
   async createSnapshot(
@@ -110,8 +112,10 @@ export class DocumentVersionsService {
   async createFromStorage(documentId: string, reason: SnapshotReason, createdById: string | null): Promise<SnapshotSummary> {
     await this.flushLiveSessions(documentId);
     // The projection (and its content version) is updated in the background; bring it up to date first so the
-    // "nothing changed since the last snapshot" check below compares against what is really stored.
-    await this.store.project(documentId);
+    // "nothing changed since the last snapshot" check below compares against what is really stored. It goes through
+    // the projection service so a change made here is also fanned out (search, tree, public page): the debounced job
+    // that follows would find nothing left to change and skip it.
+    await this.projection.project(documentId);
     const unchanged = await this.latestUnchanged(documentId, reason);
     if (unchanged) return unchanged;
     const { doc } = await this.store.load(documentId);

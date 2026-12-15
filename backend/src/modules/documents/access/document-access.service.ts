@@ -52,6 +52,10 @@ export interface WorkspacePermissions {
   workspaceRole: WorkspaceRole | null;
   /** True when nothing in the workspace is hidden from this user, so callers can skip filtering. */
   seesEverything: boolean;
+  /**
+   * Per-page permissions. Empty when `seesEverything` is true and no `nodes` were passed: the tree was not read at
+   * all (the search fast path), so callers must check `seesEverything` before looking pages up here.
+   */
   permissions: Map<string, DocumentPermissions>;
 }
 
@@ -149,14 +153,23 @@ export class DocumentAccessService {
 
   /**
    * Permissions of one user on every page of a workspace. Pass `nodes` when the caller already has the tree
-   * (the cached document tree); otherwise the live, non-deleted pages are read.
+   * (the cached document tree); otherwise the live, non-deleted pages are read, unless the user sees everything
+   * anyway (OWNER/ADMIN, or a member of a workspace without any restricted page), see `permissions`.
    */
   async workspacePermissions(userId: string, workspaceId: string, nodes?: readonly TreeAccessNode[]): Promise<WorkspacePermissions> {
-    const [membership, shares, pages] = await Promise.all([
-      this.prisma.workspaceMember.findUnique({
-        where: { workspaceId_userId: { workspaceId, userId } },
-        select: { role: true },
-      }),
+    const membership = await this.prisma.workspaceMember.findUnique({
+      where: { workspaceId_userId: { workspaceId, userId } },
+      select: { role: true },
+    });
+    if (!nodes && membership) {
+      // Fast path for search on every keystroke: no full scan of the workspace's pages when nothing can be hidden.
+      // The count uses the partial index on restricted pages (deleted ones included, which only errs on the safe side).
+      const unrestricted =
+        isUnrestrictedRole(membership.role) ||
+        (await this.prisma.document.count({ where: { workspaceId, memberAccess: { not: null } } })) === 0;
+      if (unrestricted) return { workspaceRole: membership.role, seesEverything: true, permissions: new Map() };
+    }
+    const [shares, pages] = await Promise.all([
       this.prisma.documentShare.findMany({
         where: { userId, document: { workspaceId } },
         select: { documentId: true, level: true },
@@ -196,6 +209,35 @@ export class DocumentAccessService {
       )
       SELECT id FROM subtree`;
     return rows.map((row) => row.id);
+  }
+
+  /**
+   * What a page inherits from `ancestorId` and everything above it, deleted pages included: the strictest member
+   * restriction and, per user, the highest direct share. Used when a page is detached from its ancestors (restored
+   * while its parent stays in the trash), so it can keep exactly the access it had.
+   */
+  async inheritedFrom(
+    ancestorId: string,
+    client: Pick<PrismaService, '$queryRaw'> = this.prisma,
+  ): Promise<{ memberCap: PageMemberAccess | null; shares: Map<string, DocumentAccessLevel> }> {
+    const rows = await client.$queryRaw<{ member_access: PageMemberAccess | null; user_id: string | null; level: DocumentAccessLevel | null }[]>`
+      WITH RECURSIVE chain AS (
+        SELECT id, parent_id, member_access, 0 AS depth FROM documents WHERE id = ${ancestorId}::uuid
+        UNION ALL
+        SELECT d.id, d.parent_id, d.member_access, c.depth + 1
+        FROM documents d JOIN chain c ON d.id = c.parent_id
+        WHERE c.depth < ${MAX_TREE_DEPTH}
+      )
+      SELECT c.member_access, s.user_id, s.level
+      FROM chain c LEFT JOIN document_shares s ON s.document_id = c.id`;
+    const { memberCap } = inheritAccess(rows.map((row) => ({ memberAccess: row.member_access, shareLevel: null })));
+    const shares = new Map<string, DocumentAccessLevel>();
+    for (const row of rows) {
+      if (!row.user_id || !row.level) continue;
+      const level = maxLevel(shares.get(row.user_id), row.level);
+      if (level !== 'NONE') shares.set(row.user_id, level);
+    }
+    return { memberCap, shares };
   }
 
   /** The page followed by its ancestors up to the root, with the user's direct share on each of them. */

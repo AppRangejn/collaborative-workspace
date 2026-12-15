@@ -26,7 +26,12 @@ import { VersionsController } from './versions.controller.js';
     WorkspaceAccessModule,
     PlanLimitsModule,
     CollabPersistenceModule,
-    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }, { name: QUEUES.PAGE_REVALIDATION }, { name: QUEUES.STORAGE_CLEANUP }),
+    BullModule.registerQueue(
+      { name: QUEUES.NOTIFICATIONS },
+      { name: QUEUES.PAGE_REVALIDATION },
+      { name: QUEUES.STORAGE_CLEANUP },
+      { name: QUEUES.DOCUMENT_PROJECTION },
+    ),
   ],
   controllers: [DocumentsController, SharingController, PublicPagesController, AttachmentsController, VersionsController],
   providers: [

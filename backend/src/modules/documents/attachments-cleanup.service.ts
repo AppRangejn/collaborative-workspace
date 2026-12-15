@@ -11,6 +11,7 @@ import { AttachmentStatus } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
+import { decodeSnapshotState } from '../collab-gateway/persistence/snapshot-codec.js';
 import type { Block } from './content/block.types.js';
 import { docFromState, extractDocumentContent } from './content/ydoc-content.js';
 
@@ -172,10 +173,15 @@ export class AttachmentsCleanupService {
   }
 
   private async snapshotReferences(documentId: string): Promise<Set<string>> {
-    const snapshots = await this.prisma.documentSnapshot.findMany({ where: { documentId }, select: { state: true } });
+    const snapshots = await this.prisma.documentSnapshot.findMany({
+      where: { documentId },
+      select: { state: true, stateEncoding: true },
+    });
     const ids = new Set<string>();
     for (const snapshot of snapshots) {
-      const doc = docFromState(snapshot.state);
+      // Snapshots are stored zstd-compressed (older ones RAW): decode like version preview and restore do, or images
+      // that only old versions reference would be treated as unreferenced and deleted.
+      const doc = docFromState(await decodeSnapshotState(snapshot.state, snapshot.stateEncoding));
       try {
         for (const id of referencedAttachmentIds(extractDocumentContent(doc).blocks)) ids.add(id);
       } finally {

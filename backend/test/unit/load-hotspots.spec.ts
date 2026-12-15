@@ -149,12 +149,20 @@ describe('CollabSessionService after a flush', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }));
   afterEach(() => vi.useRealTimers());
 
-  it('does not schedule a projection when the update was already in the log', async () => {
+  it('schedules a projection even when the update was already in the log (the first writer may have died)', async () => {
     const { service, notifier } = sessionService({ stored: false });
     const session = await open(service);
     session.doc.getText('t').insert(0, 'x');
     await service.flush('doc-1');
-    expect(notifier.enqueueProjection).not.toHaveBeenCalled();
+    expect(notifier.enqueueProjection).toHaveBeenCalledWith('doc-1');
+  });
+
+  it('a failed projection enqueue does not fail the flush or skip the snapshot check', async () => {
+    const { service, notifier } = sessionService({ stored: true });
+    notifier.enqueueProjection.mockImplementationOnce(() => Promise.reject(new Error('redis down')));
+    const session = await open(service);
+    session.doc.getText('t').insert(0, 'x');
+    await expect(service.flush('doc-1')).resolves.toBe(true);
   });
 
   it('schedules a debounced projection after storing a new update', async () => {

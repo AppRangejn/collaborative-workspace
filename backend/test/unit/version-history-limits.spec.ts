@@ -75,7 +75,9 @@ function setup() {
     project: vi.fn(() => Promise.resolve(null)),
   };
   const bus = { requestFlush: vi.fn(() => Promise.resolve('flushed')) };
-  const service = new DocumentVersionsService(prisma as never, store as never, bus as never, {} as never);
+  const service = new DocumentVersionsService(prisma as never, store as never, bus as never, {} as never, {
+    project: store.project,
+  } as never);
 
   const save = async (reason: SnapshotReason, times: number) => {
     for (let i = 0; i < times; i++) {
