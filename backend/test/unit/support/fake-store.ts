@@ -5,7 +5,8 @@ const matches = (row: Row, where: Where): boolean =>
   Object.entries(where).every(([key, expected]) => {
     const actual = row[key];
     if (expected && typeof expected === 'object' && !(expected instanceof Date)) {
-      const condition = expected as { lt?: number; lte?: number; not?: unknown };
+      const condition = expected as { lt?: number; lte?: number; not?: unknown; in?: unknown[] };
+      if ('in' in condition) return (condition.in ?? []).includes(actual);
       if ('not' in condition) return actual !== condition.not;
       if (condition.lt !== undefined) return (actual as number) < condition.lt;
       if (condition.lte !== undefined) return (actual as number) <= condition.lte;
@@ -120,6 +121,7 @@ export class FakeTable {
 export type FakeDatabase<T extends Record<string, FakeTable>> = T & {
   queries: string[];
   $queryRaw(strings: TemplateStringsArray): Promise<unknown[]>;
+  $executeRaw(strings: TemplateStringsArray): Promise<number>;
   $transaction<R>(fn: ((tx: FakeDatabase<T>) => Promise<R>) | Promise<unknown>[], options?: unknown): Promise<R>;
 };
 
@@ -131,6 +133,10 @@ export function fakeDatabase<T extends Record<string, FakeTable>>(tables: T): Fa
     $queryRaw: async (strings: TemplateStringsArray) => {
       queries.push(strings.join('?'));
       return [];
+    },
+    $executeRaw: async (strings: TemplateStringsArray) => {
+      queries.push(strings.join('?'));
+      return 0;
     },
     $transaction: async <R>(fn: ((tx: FakeDatabase<T>) => Promise<R>) | Promise<unknown>[]): Promise<R> => {
       if (Array.isArray(fn)) return (await Promise.all(fn)) as R;

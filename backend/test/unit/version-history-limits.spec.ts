@@ -70,7 +70,10 @@ function setup() {
       }),
     },
   };
-  const store = { load: vi.fn(() => Promise.resolve({ doc: pageDoc(), pendingUpdates: 0 })) };
+  const store = {
+    load: vi.fn(() => Promise.resolve({ doc: pageDoc(), pendingUpdates: 0 })),
+    project: vi.fn(() => Promise.resolve(null)),
+  };
   const bus = { requestFlush: vi.fn(() => Promise.resolve('flushed')) };
   const service = new DocumentVersionsService(prisma as never, store as never, bus as never, {} as never);
 

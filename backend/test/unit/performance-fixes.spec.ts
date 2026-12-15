@@ -103,6 +103,8 @@ describe('background job debouncing', () => {
       { incr: vi.fn(async () => 1) } as unknown as Redis,
       searchQueue as unknown as Queue,
       revalidationQueue as unknown as Queue,
+      { add: vi.fn() } as unknown as Queue,
+      { add: vi.fn() } as unknown as Queue,
     );
     return { notifier, searchQueue, revalidationQueue };
   }

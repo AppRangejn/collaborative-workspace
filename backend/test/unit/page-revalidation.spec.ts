@@ -27,6 +27,7 @@ function setup(fetchImpl: typeof fetch) {
     url: 'https://frontend.test',
     internalUrl: 'https://frontend.test',
     revalidateSecret: 'secret-value',
+    internalApiSecret: 'internal-secret-value',
   });
   const job = { data: { documentId: 'doc-1', slug: 'notes-abc123', correlationId: 'corr-1' }, attemptsMade: 0 };
   return { db, processor, order, job: job as unknown as Job<RevalidatePageJob> };

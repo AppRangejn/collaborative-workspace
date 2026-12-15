@@ -39,6 +39,10 @@ class FakeBus {
     for (const handler of this.handlers.get(event.type) ?? []) void handler(event);
   }
 
+  isRestoreLocked(): Promise<boolean> {
+    return Promise.resolve(false);
+  }
+
   markLive(): Promise<void> {
     return Promise.resolve();
   }
@@ -56,7 +60,7 @@ class FakeStore {
     return Promise.resolve({ doc, pendingUpdates: 0 });
   }
 
-  persist(documentId: string, update: Uint8Array) {
+  append(documentId: string, update: Uint8Array) {
     if (this.hang) return new Promise<never>(() => undefined);
     this.persisted.push(update);
     return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, contentChanged: true, stored: true, publicationSlug: null });
@@ -71,7 +75,7 @@ function instance(id: string, hub: Hub, base: Uint8Array) {
   const service = new CollabSessionService(
     store as never,
     { lastSnapshotAt: () => Promise.resolve(new Date()), createSnapshot: () => Promise.resolve() } as never,
-    { contentChanged: () => Promise.resolve() } as never,
+    { contentChanged: () => Promise.resolve(), enqueueProjection: () => Promise.resolve() } as never,
     {} as never,
     bus as never,
     { sessions: metric(), connections: metric(), updatesApplied: metric(), updatesRejected: metric(), updatesPublished: metric(), flushes: metric(), flushDuration: metric() } as never,

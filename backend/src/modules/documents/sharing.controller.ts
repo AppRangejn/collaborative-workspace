@@ -5,7 +5,8 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator.js';
 import type { AuthUser } from '../../common/types/auth-user.js';
 import { THROTTLE } from '../../constants/index.js';
 import { trackByUser } from '../../infrastructure/throttler/throttle-trackers.js';
-import { PublicationInfoDto } from './dto/document.dto.js';
+import { ShareToken } from '../../common/decorators/share-token.decorator.js';
+import { MemberAccessDto, PublicationInfoDto, SetMemberAccessDto, UserRefDto } from './dto/document.dto.js';
 import {
   CreateShareLinkDto,
   CreatedShareLinkDto,
@@ -28,6 +29,26 @@ export class SharingController {
     private readonly sharingService: SharingService,
     private readonly publicationService: PublicationService,
   ) {}
+
+  @Put('documents/:documentId/member-access')
+  @ApiOkResponse({ type: MemberAccessDto, description: 'Workspace OWNER/ADMIN only' })
+  setMemberAccess(
+    @CurrentUser() user: AuthUser,
+    @Param('documentId', uuid) documentId: string,
+    @Body() dto: SetMemberAccessDto,
+  ): Promise<MemberAccessDto> {
+    return this.sharingService.setMemberAccess(user.id, documentId, dto);
+  }
+
+  @Get('documents/:documentId/mention-candidates')
+  @ApiOkResponse({ type: [UserRefDto] })
+  mentionCandidates(
+    @CurrentUser() user: AuthUser,
+    @Param('documentId', uuid) documentId: string,
+    @ShareToken() shareToken?: string,
+  ): Promise<UserRefDto[]> {
+    return this.sharingService.mentionCandidates(user.id, documentId, shareToken);
+  }
 
   @Get('documents/:documentId/shares')
   @ApiOkResponse({ type: [ShareDto] })

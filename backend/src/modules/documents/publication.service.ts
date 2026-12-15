@@ -42,6 +42,9 @@ export class PublicationService {
     const publication = document.publication ?? (await this.createPublication(documentId, document.title, userId));
 
     await Promise.all([
+      // Edits flushed just above reach the projection in the background; when it changes, the projection job
+      // revalidates the page again, so the page converges to the latest content.
+      this.notifier.enqueueProjection(documentId, { immediate: true }),
       this.notifier.enqueueRevalidation(documentId, publication.slug, { immediate: true }),
       this.notifier.invalidateTree(access.workspaceId),
     ]);

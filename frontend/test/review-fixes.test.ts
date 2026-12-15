@@ -15,9 +15,9 @@ describe('attachment ids from the shared document', () => {
 describe('edge middleware configuration', () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  it('fails loudly when JWT_ACCESS_SECRET is missing instead of signing everyone out', async () => {
-    vi.stubEnv('JWT_ACCESS_SECRET', '');
-    await expect(middleware(new NextRequest('http://localhost:3000/workspaces'))).rejects.toThrow(/JWT_ACCESS_SECRET/);
+  it('fails loudly when JWT_PUBLIC_KEY is missing instead of signing everyone out', async () => {
+    vi.stubEnv('JWT_PUBLIC_KEY', '');
+    await expect(middleware(new NextRequest('http://localhost:3000/workspaces'))).rejects.toThrow(/JWT_PUBLIC_KEY/);
   });
 });
 

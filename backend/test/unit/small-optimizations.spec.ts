@@ -22,7 +22,7 @@ import { PublicationService } from '../../src/modules/documents/publication.serv
 import { fakeDatabase, FakeTable } from './support/fake-store.js';
 
 describe('the publication is resolved inside the write transaction', () => {
-  it('persist returns the slug of a published document', async () => {
+  it('the projection returns the slug of a published document', async () => {
     let updateId = 0;
     const db = fakeDatabase({
       document: new FakeTable([['id']]),
@@ -48,22 +48,18 @@ describe('the publication is resolved inside the write transaction', () => {
     );
     const doc = new Y.Doc();
     doc.getText('title').insert(0, 'Notes');
-    const change = await store.persist(
-      'doc-1',
-      Y.encodeStateAsUpdate(doc),
-      null,
-    );
-    expect(change).toMatchObject({
-      stored: true,
+    expect(
+      await store.append('doc-1', Y.encodeStateAsUpdate(doc), null),
+    ).toMatchObject({ stored: true });
+    expect(await store.project('doc-1')).toMatchObject({
+      contentChanged: true,
       publicationSlug: 'notes-abc',
     });
-    const again = await store.persist(
-      'doc-1',
-      Y.encodeStateAsUpdate(doc),
-      null,
-    );
-    expect(again).toMatchObject({
-      stored: false,
+    expect(
+      await store.append('doc-1', Y.encodeStateAsUpdate(doc), null),
+    ).toMatchObject({ stored: false });
+    expect(await store.project('doc-1')).toMatchObject({
+      contentChanged: false,
       publicationSlug: 'notes-abc',
     });
   });
@@ -77,6 +73,8 @@ describe('the publication is resolved inside the write transaction', () => {
       { incr: vi.fn(async () => 1) } as unknown as Redis,
       { add: vi.fn(async () => undefined) } as unknown as Queue,
       revalidationQueue as unknown as Queue,
+      { add: vi.fn(async () => undefined) } as unknown as Queue,
+      { add: vi.fn(async () => undefined) } as unknown as Queue,
     );
     const revalidatedSlugs = () =>
       (
@@ -130,7 +128,13 @@ describe('versioned cache reads take one Redis round trip', () => {
     const findMany = vi.fn();
     const service = new DocumentsService(
       { document: { findMany } } as never,
-      {} as never,
+      {
+        workspacePermissions: vi.fn(async () => ({
+          workspaceRole: WorkspaceRole.EDITOR,
+          seesEverything: true,
+          permissions: new Map(),
+        })),
+      } as never,
       { requireMember: vi.fn(async () => undefined) } as never,
       {} as never,
       {} as never,
@@ -273,6 +277,7 @@ describe('presence is not echoed back to its sender', () => {
         on: () => undefined,
         publish: async () => undefined,
         markLive: async () => undefined,
+        isRestoreLocked: async () => false,
       } as never,
       {
         sessions: metric(),
@@ -332,7 +337,11 @@ describe('notification recipients are checked in one batch', () => {
     document: { workspaceId: string; deletedAt: Date | null } | null,
   ) {
     const prisma = {
-      document: { findUnique: vi.fn(async () => document) },
+      $queryRaw: vi.fn(async () =>
+        document
+          ? [{ id: 'doc-1', workspace_id: document.workspaceId, deleted_at: document.deletedAt, member_access: null, share_level: null }]
+          : [],
+      ),
       workspaceMember: {
         findMany: vi.fn(async () => [
           { userId: 'viewer', role: WorkspaceRole.VIEWER },
@@ -361,7 +370,7 @@ describe('notification recipients are checked in one batch', () => {
       'viewer',
     ]);
     expect([...viewers].sort()).toEqual(['editor', 'guest', 'viewer']);
-    expect(prisma.document.findUnique).toHaveBeenCalledTimes(1);
+    expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
     expect(prisma.workspaceMember.findMany).toHaveBeenCalledTimes(1);
     expect(prisma.documentShare.findMany).toHaveBeenCalledTimes(1);
   });
@@ -381,6 +390,6 @@ describe('notification recipients are checked in one batch', () => {
       deletedAt: null,
     });
     expect((await service.viewersAmong('doc-1', [])).size).toBe(0);
-    expect(prisma.document.findUnique).not.toHaveBeenCalled();
+    expect(prisma.$queryRaw).not.toHaveBeenCalled();
   });
 });

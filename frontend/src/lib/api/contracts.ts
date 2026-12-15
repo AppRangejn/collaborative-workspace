@@ -55,6 +55,9 @@ export interface Invitation {
   createdAt: string;
 }
 
+/** The most workspace members get from their role on a page and its subpages (OWNER/ADMIN are never capped). */
+export type PageMemberAccess = 'NONE' | 'VIEW' | 'COMMENT';
+
 export interface TreeNode {
   id: string;
   parentId: string | null;
@@ -62,6 +65,8 @@ export interface TreeNode {
   icon: string | null;
   position: number;
   isPublished: boolean;
+  /** Restriction set on this page itself. */
+  memberAccess?: PageMemberAccess | null;
   updatedAt: string;
 }
 
@@ -76,6 +81,14 @@ export interface DocumentPermissions {
   canComment: boolean;
   canEdit: boolean;
   canManage: boolean;
+  canRestrict: boolean;
+}
+
+export interface MemberAccess {
+  /** Set on this page. */
+  memberAccess: PageMemberAccess | null;
+  /** What applies: the strictest restriction on this page or an ancestor. */
+  inheritedMemberAccess: PageMemberAccess | null;
 }
 
 export interface PublicationInfo {
@@ -92,6 +105,7 @@ export interface DocumentDetails {
   icon: string | null;
   contentVersion: number;
   permissions: DocumentPermissions;
+  restriction: MemberAccess;
   publication: PublicationInfo | null;
   lastEditedBy: UserRef | null;
   createdAt: string;

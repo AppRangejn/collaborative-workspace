@@ -11,8 +11,10 @@ import { JOBS, QUEUES } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { publicUserSelect, toUserDto } from '../auth/dto/user.dto.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
+import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import type { DocumentSharedJob } from '../notifications/jobs/notification-jobs.js';
 import { DocumentAccessService } from './access/document-access.service.js';
+import { MemberAccessDto, SetMemberAccessDto, UserRefDto } from './dto/document.dto.js';
 import {
   CreateShareLinkDto,
   CreatedShareLinkDto,
@@ -36,6 +38,7 @@ export class SharingService {
     private readonly access: DocumentAccessService,
     private readonly collabBus: CollabBusService,
     private readonly cls: ClsService,
+    private readonly notifier: ContentChangeNotifier,
     @InjectQueue(QUEUES.NOTIFICATIONS) private readonly notifications: Queue<DocumentSharedJob>,
     @Inject(frontendConfig.KEY) private readonly frontend: ConfigType<typeof frontendConfig>,
   ) {}
@@ -63,7 +66,8 @@ export class SharingService {
       create: { documentId, userId: user.id, level: dto.level, grantedById: actorId },
       update: { level: dto.level, grantedById: actorId },
     });
-    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId], userIds: [user.id] });
+    // A share applies to the page and all its subpages: live sessions on any of them re-check this user.
+    await this.collabBus.publish({ type: 'access-changed', documentIds: await this.access.subtreeIds(documentId), userIds: [user.id] });
     await this.notifications.add(
       JOBS.NOTIFY_DOCUMENT_SHARED,
       {
@@ -84,8 +88,42 @@ export class SharingService {
     await this.access.require({ userId: actorId, documentId }, 'manage');
     const { count } = await this.prisma.documentShare.deleteMany({ where: { documentId, userId } });
     if (count === 0) throw new NotFoundAppException('Share');
-    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId], userIds: [userId] });
+    await this.collabBus.publish({ type: 'access-changed', documentIds: await this.access.subtreeIds(documentId), userIds: [userId] });
     this.logger.log({ event: 'document.unshared', documentId, userId, actorId });
+  }
+
+  /**
+   * Restricts what workspace members get from their role on a page and all its subpages (null lifts it). Only OWNER
+   * and ADMIN can do this, and they are never restricted themselves; people with a share keep their shared level.
+   */
+  async setMemberAccess(actorId: string, documentId: string, dto: SetMemberAccessDto): Promise<MemberAccessDto> {
+    const access = await this.access.require({ userId: actorId, documentId }, 'restrict');
+    await this.prisma.document.update({ where: { id: documentId }, data: { memberAccess: dto.memberAccess }, select: { id: true } });
+    const subtree = await this.access.subtreeIds(documentId);
+    await Promise.all([
+      this.notifier.invalidateTree(access.workspaceId),
+      this.collabBus.publish({ type: 'access-changed', documentIds: subtree }),
+    ]);
+    this.logger.log({ event: 'document.member_access_set', documentId, memberAccess: dto.memberAccess, actorId });
+    const updated = await this.access.require({ userId: actorId, documentId }, 'view');
+    return { memberAccess: updated.memberAccess, inheritedMemberAccess: updated.inheritedMemberAccess };
+  }
+
+  /** People who can be @mentioned on a page: workspace members and shared users who can actually view it. */
+  async mentionCandidates(userId: string, documentId: string, shareToken?: string): Promise<UserRefDto[]> {
+    const access = await this.access.require({ userId, documentId, shareToken }, 'view');
+    const [members, shared] = await Promise.all([
+      this.prisma.workspaceMember.findMany({ where: { workspaceId: access.workspaceId }, select: { userId: true } }),
+      this.prisma.documentShare.findMany({ where: { document: { workspaceId: access.workspaceId } }, select: { userId: true } }),
+    ]);
+    const candidates = [...new Set([...members, ...shared].map((row) => row.userId))].filter((id) => id !== userId);
+    const viewers = await this.access.viewersAmong(documentId, candidates);
+    if (viewers.size === 0) return [];
+    return this.prisma.user.findMany({
+      where: { id: { in: [...viewers] } },
+      select: { id: true, name: true },
+      orderBy: { name: 'asc' },
+    });
   }
 
   async createLink(actorId: string, documentId: string, dto: CreateShareLinkDto): Promise<CreatedShareLinkDto> {
@@ -118,7 +156,7 @@ export class SharingService {
       data: { revokedAt: new Date() },
     });
     if (count === 0) throw new NotFoundAppException('Share link');
-    await this.collabBus.publish({ type: 'access-changed', documentIds: [documentId] });
+    await this.collabBus.publish({ type: 'access-changed', documentIds: await this.access.subtreeIds(documentId) });
   }
 
   async resolveLink(token: string): Promise<ResolvedShareLinkDto> {

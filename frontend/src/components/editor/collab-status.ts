@@ -1,4 +1,11 @@
-export type ConnectionState = 'connecting' | 'synced' | 'offline' | 'closed';
+export type ConnectionState = 'connecting' | 'synced' | 'offline' | 'restoring' | 'closed';
+
+/**
+ * The server closes every socket of a page with this code while a version is being restored, and refuses new ones
+ * until it is done. It is outside 4400-4499 on purpose: y-websocket reconnects on its own, and the first full sync
+ * after the restore brings the restored content (edits not sent yet are merged on top of it).
+ */
+export const RESTORING_CLOSE_CODE = 4503;
 
 export type CloseReason = 'unauthorized' | 'forbidden' | 'not-found' | 'deleted' | 'permissions-changed' | 'too-large' | 'other';
 
@@ -49,6 +56,9 @@ export function describeStatus(status: CollabStatus): { label: string; tone: 'ok
         ? 'You have changes that are not saved yet. They will sync automatically when the connection is back.'
         : 'Changes will sync when the connection is back.',
     };
+  }
+  if (status.state === 'restoring') {
+    return { label: 'Restoring version…', tone: 'warn', detail: 'A previous version of this page is being restored. Editing resumes in a moment.' };
   }
   if (status.state === 'connecting') return { label: 'Connecting…', tone: 'muted' };
   if (status.hasUnsyncedChanges) return { label: 'Saving…', tone: 'muted' };

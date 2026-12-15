@@ -9,6 +9,8 @@ import { AttachmentsCleanupProcessor } from './attachments-cleanup.processor.js'
 import { AttachmentsCleanupService } from './attachments-cleanup.service.js';
 import { AttachmentsController } from './attachments.controller.js';
 import { AttachmentsService } from './attachments.service.js';
+import { DocumentCompactionProcessor } from './document-compaction.processor.js';
+import { DocumentProjectionProcessor } from './document-projection.processor.js';
 import { DocumentsController } from './documents.controller.js';
 import { DocumentsService } from './documents.service.js';
 import { PageRevalidationProcessor } from './page-revalidation.processor.js';
@@ -35,6 +37,8 @@ import { VersionsController } from './versions.controller.js';
     AttachmentsCleanupService,
     AttachmentsCleanupProcessor,
     PageRevalidationProcessor,
+    DocumentProjectionProcessor,
+    DocumentCompactionProcessor,
   ],
 })
 export class DocumentsModule {}

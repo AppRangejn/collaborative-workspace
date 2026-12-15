@@ -35,6 +35,10 @@ export class HttpClient {
     return this.request<T>('GET', path);
   }
 
+  head(path: string): Promise<HttpResponse<undefined>> {
+    return this.request<undefined>('HEAD', path);
+  }
+
   post<T>(path: string, body?: unknown): Promise<HttpResponse<T>> {
     return this.request<T>('POST', path, body);
   }

@@ -3,7 +3,16 @@
 import { useState } from 'react';
 import type { WebsocketProvider } from 'y-websocket';
 import { browserApi } from '@/lib/api/browser';
-import type { AccessLevel, CreatedShareLink, LinkLevel, PublicationInfo, Share, ShareLink } from '@/lib/api/contracts';
+import type {
+  AccessLevel,
+  CreatedShareLink,
+  LinkLevel,
+  MemberAccess,
+  PageMemberAccess,
+  PublicationInfo,
+  Share,
+  ShareLink,
+} from '@/lib/api/contracts';
 import { errorMessage } from '@/lib/api/errors';
 import { waitForSync } from '../editor/use-collab-session';
 import { useResource } from '../hooks/use-resource';
@@ -19,9 +28,25 @@ interface SharePanelProps {
   publication: PublicationInfo | null;
   provider: WebsocketProvider;
   hasUnsyncedChanges: boolean;
+  /** Present for workspace OWNER/ADMIN, the only roles that may restrict a page. */
+  restriction?: MemberAccess;
   onPublicationChange: (publication: PublicationInfo | null) => void;
+  onRestrictionChange?: (restriction: MemberAccess) => void;
   onClose: () => void;
 }
+
+const MEMBER_ACCESS_OPTIONS: { value: PageMemberAccess | 'ROLE'; label: string }[] = [
+  { value: 'ROLE', label: 'Workspace members: access by their role' },
+  { value: 'COMMENT', label: 'Workspace members: can comment at most' },
+  { value: 'VIEW', label: 'Workspace members: can view at most' },
+  { value: 'NONE', label: 'Private: only owners, admins and people invited below' },
+];
+
+const MEMBER_ACCESS_LABELS: Record<PageMemberAccess, string> = {
+  COMMENT: 'can comment at most',
+  VIEW: 'can view at most',
+  NONE: 'no access (private)',
+};
 
 const LEVEL_LABELS: Record<AccessLevel, string> = { VIEW: 'Can view', COMMENT: 'Can comment', EDIT: 'Can edit' };
 
@@ -70,7 +95,16 @@ function linkExpiry(lifetime: LinkLifetime): string | undefined {
   return days ? new Date(Date.now() + days * 24 * 60 * 60 * 1000).toISOString() : undefined;
 }
 
-export function SharePanel({ documentId, publication, provider, hasUnsyncedChanges, onPublicationChange, onClose }: SharePanelProps) {
+export function SharePanel({
+  documentId,
+  publication,
+  provider,
+  hasUnsyncedChanges,
+  restriction,
+  onPublicationChange,
+  onRestrictionChange,
+  onClose,
+}: SharePanelProps) {
   const shares = useResource((signal) => browserApi.get<Share[]>(`/documents/${documentId}/shares`, { signal }), [documentId]);
   const links = useResource((signal) => browserApi.get<ShareLink[]>(`/documents/${documentId}/share-links`, { signal }), [documentId]);
   const [email, setEmail] = useState('');
@@ -80,6 +114,8 @@ export function SharePanel({ documentId, publication, provider, hasUnsyncedChang
   const [createdLink, setCreatedLink] = useState<CreatedShareLink | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [message, setMessage] = useState<{ tone: 'error' | 'success' | 'warning'; text: string } | null>(null);
+  // Kept locally so the select shows the saved value right away, before the page data is refreshed.
+  const [memberAccess, setMemberAccess] = useState<MemberAccess | undefined>(restriction);
 
   const run = async (key: string, operation: () => Promise<void>) => {
     setBusy(key);
@@ -149,6 +185,42 @@ export function SharePanel({ documentId, publication, provider, hasUnsyncedChang
             </>
           )}
         </Section>
+
+        {memberAccess && (
+          <Section title="Workspace access">
+            <Select
+              value={memberAccess.memberAccess ?? 'ROLE'}
+              aria-label="Workspace member access"
+              disabled={busy === 'member-access'}
+              onChange={(event) => {
+                const value = event.target.value as PageMemberAccess | 'ROLE';
+                void run('member-access', async () => {
+                  const updated = await browserApi.put<MemberAccess>(`/documents/${documentId}/member-access`, {
+                    memberAccess: value === 'ROLE' ? null : value,
+                  });
+                  setMemberAccess(updated);
+                  onRestrictionChange?.(updated);
+                  setMessage({ tone: 'success', text: 'Workspace access updated for this page and its subpages.' });
+                });
+              }}
+            >
+              {MEMBER_ACCESS_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </Select>
+            {memberAccess.inheritedMemberAccess && memberAccess.inheritedMemberAccess !== memberAccess.memberAccess && (
+              <p className="text-xs text-zinc-500" data-testid="inherited-restriction">
+                A parent page limits members to: {MEMBER_ACCESS_LABELS[memberAccess.inheritedMemberAccess]}. Subpages can only be more
+                restricted.
+              </p>
+            )}
+            <p className="text-xs text-zinc-500">
+              Applies to subpages too. Owners and admins always keep full access; people invited below keep their level.
+            </p>
+          </Section>
+        )}
 
         <Section title="Invite people to this page">
           <form

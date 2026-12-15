@@ -2,13 +2,13 @@ import { notFound } from 'next/navigation';
 import type { UserRef } from '@/lib/api/contracts';
 import { isApiError } from '@/lib/api/errors';
 import { serverConfig } from '@/lib/config';
-import { getCurrentUser, getDocument, getMembers } from '@/lib/data/loaders';
+import { getCurrentUser, getDocument, getMentionCandidates } from '@/lib/data/loaders';
 import { DocumentView } from './document-view';
 
-async function mentionCandidates(workspaceId: string, selfId: string): Promise<UserRef[]> {
+/** Only people who can view this page (restrictions and shares included) are offered for @mentions. */
+async function mentionCandidates(documentId: string, shareToken?: string): Promise<UserRef[]> {
   try {
-    const members = await getMembers(workspaceId);
-    return members.filter((member) => member.user.id !== selfId).map((member) => ({ id: member.user.id, name: member.user.name }));
+    return await getMentionCandidates(documentId, shareToken);
   } catch {
     return [];
   }
@@ -25,7 +25,7 @@ export async function DocumentPage({ documentId, shareToken, workspaceId }: { do
   if (workspaceId && document.workspaceId !== workspaceId) notFound();
 
   const user = await getCurrentUser();
-  const candidates = await mentionCandidates(document.workspaceId, user.id);
+  const candidates = await mentionCandidates(document.id, shareToken);
 
   return (
     <DocumentView

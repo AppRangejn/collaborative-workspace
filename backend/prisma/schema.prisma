@@ -27,6 +27,22 @@ enum DocumentAccessLevel {
   @@map("document_access_level")
 }
 
+/// Caps what workspace members get from their role on a page and its subpages (OWNER and ADMIN are never capped).
+enum PageMemberAccess {
+  NONE
+  VIEW
+  COMMENT
+
+  @@map("page_member_access")
+}
+
+enum SnapshotStateEncoding {
+  RAW
+  ZSTD
+
+  @@map("snapshot_state_encoding")
+}
+
 enum SnapshotReason {
   AUTO
   MANUAL
@@ -200,21 +216,22 @@ model WorkspaceInvitation {
 }
 
 model Document {
-  id             String    @id @default(uuid(7)) @db.Uuid
-  workspaceId    String    @map("workspace_id") @db.Uuid
-  parentId       String?   @map("parent_id") @db.Uuid
-  position       Float     @db.DoublePrecision
-  title          String    @default("") @db.VarChar(500)
-  icon           String?   @db.VarChar(64)
-  contentText    String    @default("") @map("content_text")
-  contentBlocks  Json      @default("[]") @map("content_blocks")
-  contentHash    String?   @map("content_hash") @db.Char(64)
-  contentVersion Int       @default(0) @map("content_version")
-  createdById    String?   @map("created_by_id") @db.Uuid
-  lastEditedById String?   @map("last_edited_by_id") @db.Uuid
-  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt      DateTime  @updatedAt @map("updated_at") @db.Timestamptz(3)
-  deletedAt      DateTime? @map("deleted_at") @db.Timestamptz(3)
+  id             String            @id @default(uuid(7)) @db.Uuid
+  workspaceId    String            @map("workspace_id") @db.Uuid
+  parentId       String?           @map("parent_id") @db.Uuid
+  position       Float             @db.DoublePrecision
+  title          String            @default("") @db.VarChar(500)
+  icon           String?           @db.VarChar(64)
+  contentText    String            @default("") @map("content_text")
+  contentBlocks  Json              @default("[]") @map("content_blocks")
+  contentHash    String?           @map("content_hash") @db.Char(64)
+  contentVersion Int               @default(0) @map("content_version")
+  createdById    String?           @map("created_by_id") @db.Uuid
+  lastEditedById String?           @map("last_edited_by_id") @db.Uuid
+  createdAt      DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime          @updatedAt @map("updated_at") @db.Timestamptz(3)
+  deletedAt      DateTime?         @map("deleted_at") @db.Timestamptz(3)
+  memberAccess   PageMemberAccess? @map("member_access")
 
   workspace     Workspace            @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
   parent        Document?            @relation("DocumentTree", fields: [parentId, workspaceId], references: [id, workspaceId], onDelete: Cascade)
@@ -254,6 +271,8 @@ model DocumentUpdate {
   documentId String   @map("document_id") @db.Uuid
   update     Bytes
   updateHash String   @map("update_hash") @db.Char(64)
+  /// Author of the update; the background projection copies the newest one into documents.last_edited_by_id.
+  editorId   String?  @map("editor_id") @db.Uuid
   createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   document Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
@@ -264,14 +283,16 @@ model DocumentUpdate {
 }
 
 model DocumentSnapshot {
-  id             String         @id @default(uuid(7)) @db.Uuid
-  documentId     String         @map("document_id") @db.Uuid
+  id             String                @id @default(uuid(7)) @db.Uuid
+  documentId     String                @map("document_id") @db.Uuid
   state          Bytes
-  title          String         @db.VarChar(500)
-  contentVersion Int            @map("content_version")
+  /// How `state` is stored: ZSTD for snapshots written since compression was added, RAW for older ones.
+  stateEncoding  SnapshotStateEncoding @default(RAW) @map("state_encoding")
+  title          String                @db.VarChar(500)
+  contentVersion Int                   @map("content_version")
   reason         SnapshotReason
-  createdById    String?        @map("created_by_id") @db.Uuid
-  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  createdById    String?               @map("created_by_id") @db.Uuid
+  createdAt      DateTime              @default(now()) @map("created_at") @db.Timestamptz(3)
 
   document  Document @relation(fields: [documentId], references: [id], onDelete: Cascade)
   createdBy User?    @relation(fields: [createdById], references: [id], onDelete: SetNull)
@@ -333,6 +354,8 @@ model DocumentSearchIndex {
   documentId     String                   @id @map("document_id") @db.Uuid
   workspaceId    String                   @map("workspace_id") @db.Uuid
   searchVector   Unsupported("tsvector")? @map("search_vector")
+  /// Lowercased, unaccented title + start of the text, for trigram (word_similarity) matching of word forms.
+  searchText     String?                  @map("search_text")
   indexedVersion Int                      @map("indexed_version")
   indexedAt      DateTime                 @default(now()) @map("indexed_at") @db.Timestamptz(3)
 
@@ -342,6 +365,7 @@ model DocumentSearchIndex {
   @@unique([documentId, workspaceId])
   @@index([workspaceId])
   @@index([searchVector], type: Gin)
+  @@index([searchText(ops: raw("gin_trgm_ops"))], type: Gin)
   @@map("document_search_index")
 }
 

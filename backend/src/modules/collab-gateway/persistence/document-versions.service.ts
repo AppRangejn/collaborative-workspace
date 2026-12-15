@@ -15,6 +15,7 @@ import { docFromState, extractDocumentContent } from '../../documents/content/yd
 import { CollabBusService } from '../bus/collab-bus.service.js';
 import { ContentChangeNotifier } from './content-change.notifier.js';
 import { CrdtStoreService } from './crdt-store.service.js';
+import { decodeSnapshotState, encodeSnapshotState } from './snapshot-codec.js';
 
 export interface SnapshotSummary {
   id: string;
@@ -32,6 +33,13 @@ export const SNAPSHOTS_KEPT: Readonly<Record<SnapshotReason, number>> = {
   [SnapshotReason.MANUAL]: COLLAB_MANUAL_SNAPSHOTS_KEPT,
   [SnapshotReason.BEFORE_RESTORE]: COLLAB_RESTORE_BACKUPS_KEPT,
 };
+
+const restoreInProgress = () =>
+  new AppException(
+    HttpStatus.CONFLICT,
+    ErrorCode.Conflict,
+    'Another version of this page is being restored right now. Try again in a few seconds.',
+  );
 
 const unsavedLiveChanges = () =>
   new AppException(
@@ -77,6 +85,8 @@ export class DocumentVersionsService {
     createdById: string | null,
   ): Promise<SnapshotSummary> {
     const content = extractDocumentContent(doc);
+    // Encode synchronously (the doc may change right after), compress off the event loop.
+    const encoded = await encodeSnapshotState(Y.encodeStateAsUpdate(doc));
     const document = await this.prisma.document.findUniqueOrThrow({
       where: { id: documentId },
       select: { contentVersion: true },
@@ -84,7 +94,7 @@ export class DocumentVersionsService {
     const snapshot = await this.prisma.documentSnapshot.create({
       data: {
         documentId,
-        state: Buffer.from(Y.encodeStateAsUpdate(doc)),
+        ...encoded,
         title: content.title,
         contentVersion: document.contentVersion,
         reason,
@@ -99,6 +109,9 @@ export class DocumentVersionsService {
 
   async createFromStorage(documentId: string, reason: SnapshotReason, createdById: string | null): Promise<SnapshotSummary> {
     await this.flushLiveSessions(documentId);
+    // The projection (and its content version) is updated in the background; bring it up to date first so the
+    // "nothing changed since the last snapshot" check below compares against what is really stored.
+    await this.store.project(documentId);
     const unchanged = await this.latestUnchanged(documentId, reason);
     if (unchanged) return unchanged;
     const { doc } = await this.store.load(documentId);
@@ -159,7 +172,7 @@ export class DocumentVersionsService {
       include: { createdBy: { select: { id: true, name: true } } },
     });
     if (!snapshot) throw new NotFoundAppException('Version');
-    const doc = docFromState(snapshot.state);
+    const doc = docFromState(await decodeSnapshotState(snapshot.state, snapshot.stateEncoding));
     try {
       return { summary: snapshot, content: extractDocumentContent(doc) };
     } finally {
@@ -167,38 +180,51 @@ export class DocumentVersionsService {
     }
   }
 
+  /**
+   * Restores a snapshot without silently losing concurrent edits:
+   * 1. take the per-document restore lock (a second restore gets 409);
+   * 2. every gateway instance closes the document's sockets with RESTORING and flushes, so everything typed before
+   *    is persisted, and refuses new connections while the lock is held;
+   * 3. back up the current state, apply the restore as a regular CRDT update and broadcast it;
+   * 4. release the lock: clients reconnect, sync, and see the restored version. Edits still in flight on a client
+   *    are sent on that resync and merged on top instead of being dropped.
+   */
   async restore(documentId: string, snapshotId: string, userId: string): Promise<SnapshotSummary> {
     const snapshot = await this.prisma.documentSnapshot.findFirst({ where: { id: snapshotId, documentId } });
     if (!snapshot) throw new NotFoundAppException('Version');
 
-    await this.flushLiveSessions(documentId);
-    const { doc: current } = await this.store.load(documentId);
-    const target = docFromState(snapshot.state);
+    const lock = await this.bus.acquireRestoreLock(documentId);
+    if (!lock) throw restoreInProgress();
     try {
-      const backup = await this.createSnapshot(documentId, current, SnapshotReason.BEFORE_RESTORE, userId);
-      const update = buildRestoreUpdate(current, target);
-      const change = await this.store.persist(documentId, update, userId);
-      await this.bus.publish({
-        type: 'document-update',
-        documentId,
-        update: Buffer.from(update).toString('base64'),
-        origin: this.bus.instanceId,
-        stored: true,
-      });
-      await this.notifier.contentChanged(documentId, change.workspaceId, {
-        treeChanged: change.titleChanged,
-        publicationSlug: change.publicationSlug,
-      });
-      this.logger.log({ event: 'collab.version_restored', documentId, snapshotId, backupSnapshotId: backup.id, userId });
-      return backup;
+      await this.flushLiveSessions(documentId, 'restore');
+      const { doc: current } = await this.store.load(documentId);
+      const target = docFromState(await decodeSnapshotState(snapshot.state, snapshot.stateEncoding));
+      try {
+        const backup = await this.createSnapshot(documentId, current, SnapshotReason.BEFORE_RESTORE, userId);
+        const update = buildRestoreUpdate(current, target);
+        await this.store.append(documentId, update, userId);
+        await this.bus.publish({
+          type: 'document-update',
+          documentId,
+          update: Buffer.from(update).toString('base64'),
+          origin: this.bus.instanceId,
+          stored: true,
+        });
+        await this.notifier.enqueueProjection(documentId, { immediate: true });
+        this.logger.log({ event: 'collab.version_restored', documentId, snapshotId, backupSnapshotId: backup.id, userId });
+        return backup;
+      } finally {
+        current.destroy();
+        target.destroy();
+      }
     } finally {
-      current.destroy();
-      target.destroy();
+      await this.bus.publish({ type: 'restore-finished', documentId }).catch(() => undefined);
+      await this.bus.releaseRestoreLock(documentId, lock);
     }
   }
 
-  private async flushLiveSessions(documentId: string): Promise<void> {
-    const outcome = await this.bus.requestFlush(documentId);
+  private async flushLiveSessions(documentId: string, reason?: 'restore'): Promise<void> {
+    const outcome = await this.bus.requestFlush(documentId, reason ? { reason } : {});
     if (outcome === 'failed') {
       this.logger.warn({ event: 'collab.flush_failed_before_version_change', documentId });
       throw unsavedLiveChanges();

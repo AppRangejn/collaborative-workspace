@@ -1,5 +1,5 @@
-import { JwtService } from '@nestjs/jwt';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { environmentKeys, signRaw } from '../support/jwt-keys.js';
 import { appendParagraph, connectCollab, documentText, type CollabClient } from './support/collab-client.js';
 import { createDocument, createWorkspace, type DocumentBody } from './support/fixtures.js';
 import type { ApiError } from './support/http-client.js';
@@ -53,10 +53,7 @@ describe('fixes from the pre-submission review', () => {
 
   it('the gateway closes a socket when its access token expires and the client reconnects with a fresh one', async () => {
     const document: DocumentBody = await createDocument(owner, workspaceId, 'Short token');
-    const shortLived = await new JwtService().signAsync(
-      { sub: owner.id, email: owner.email, typ: 'access' },
-      { secret: process.env.JWT_ACCESS_SECRET, expiresIn: 2, algorithm: 'HS256' },
-    );
+    const shortLived = await signRaw(environmentKeys().privateKey, { sub: owner.id, email: owner.email, typ: 'access' }, 2);
     const client = connectCollab(stack.collabUrl, document.id, shortLived);
     clients.push(client);
     await client.synced();

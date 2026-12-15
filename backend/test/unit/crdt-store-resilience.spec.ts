@@ -30,12 +30,15 @@ function paragraphUpdate(doc: Y.Doc, text: string): Uint8Array {
 }
 
 describe('CrdtStoreService when the projection cannot be built', () => {
-  it('still stores the raw update, keeps the old projection and recovers on the next flush', async () => {
+  it('still stores the raw update, keeps the old projection and recovers on the next projection', async () => {
     const db = fakeDatabase({
       document: new FakeTable([['id']]),
       documentState: new FakeTable([['documentId']]),
       documentUpdate: new FakeTable([['documentId', 'updateHash']]),
+      user: new FakeTable([['id']]),
     });
+    db.user.insert({ id: 'user-1' });
+    db.user.insert({ id: 'user-2' });
     db.document.insert({ id: 'doc-1', workspaceId: 'ws-1', title: '', contentText: 'old', contentVersion: 3 });
     const store = new CrdtStoreService(db as unknown as PrismaService, {
       persistDebounceMs: 0,
@@ -46,14 +49,16 @@ describe('CrdtStoreService when the projection cannot be built', () => {
     const doc = new Y.Doc();
 
     failure.enabled = true;
-    const poisoned = await store.persist('doc-1', paragraphUpdate(doc, 'poison'), 'user-1');
-    expect(poisoned).toMatchObject({ stored: true, contentVersion: 3, titleChanged: false });
+    expect(await store.append('doc-1', paragraphUpdate(doc, 'poison'), 'user-1')).toMatchObject({ stored: true });
+    const poisoned = await store.project('doc-1');
+    expect(poisoned).toMatchObject({ contentChanged: false, contentVersion: 3, titleChanged: false });
     expect(db.documentUpdate.rows).toHaveLength(1);
-    expect(db.document.rows[0]).toMatchObject({ contentText: 'old', lastEditedById: 'user-1' });
+    expect(db.document.rows[0]).toMatchObject({ contentText: 'old', contentVersion: 3 });
 
     failure.enabled = false;
-    const next = await store.persist('doc-1', paragraphUpdate(doc, 'after'), 'user-2');
-    expect(next).toMatchObject({ stored: true, contentVersion: 4 });
+    await store.append('doc-1', paragraphUpdate(doc, 'after'), 'user-2');
+    const next = await store.project('doc-1');
+    expect(next).toMatchObject({ contentChanged: true, contentVersion: 4 });
     expect(db.document.rows[0]!.contentText).toBe('poison\nafter');
   });
 });

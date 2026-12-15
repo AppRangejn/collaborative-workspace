@@ -7,7 +7,8 @@ import type { DocumentDetails, PublicationInfo, UserRef } from '@/lib/api/contra
 import { ConnectionBanner, ConnectionStatus } from '../editor/connection-status';
 import { DocumentEditor, TitleInput } from '../editor/document-editor';
 import { colorFor, PresenceAvatars, usePresence } from '../editor/presence';
-import { useCollabSession } from '../editor/use-collab-session';
+import type { CollabStatus } from '../editor/collab-status';
+import { useCollabSession, type CollabConnection } from '../editor/use-collab-session';
 import { Alert } from '../ui/alert';
 import { Button } from '../ui/button';
 import { CommentsPanel } from './comments-panel';
@@ -31,9 +32,27 @@ const LEVEL_LABEL: Record<DocumentDetails['permissions']['level'], string> = {
   EDIT: 'Can edit',
 };
 
-export function DocumentView({ document, collabUrl, shareToken, currentUser, mentionCandidates }: DocumentViewProps) {
+export function DocumentView(props: DocumentViewProps) {
+  const { connection, status } = useCollabSession({ collabUrl: props.collabUrl, documentId: props.document.id, shareToken: props.shareToken });
+  if (!connection) {
+    return (
+      <div className="flex min-h-full flex-col">
+        <header className="flex items-center gap-3 border-b border-zinc-200 px-6 py-2">
+          <ConnectionStatus status={status} />
+        </header>
+      </div>
+    );
+  }
+  // Keyed by the doc so a new connection always starts with fresh editor and presence state.
+  return <ConnectedDocumentView key={connection.doc.guid} {...props} {...connection} status={status} />;
+}
+
+interface ConnectedDocumentViewProps extends DocumentViewProps, CollabConnection {
+  status: CollabStatus;
+}
+
+function ConnectedDocumentView({ document, shareToken, currentUser, mentionCandidates, doc, provider, status }: ConnectedDocumentViewProps) {
   const router = useRouter();
-  const { doc, provider, status } = useCollabSession({ collabUrl, documentId: document.id, shareToken });
   const users = usePresence(provider);
   const [panel, setPanel] = useState<PanelName>(null);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -42,7 +61,9 @@ export function DocumentView({ document, collabUrl, shareToken, currentUser, men
   const titleTimer = useRef<number | null>(null);
 
   const closed = status.state === 'closed';
-  const editable = document.permissions.canEdit && !closed;
+  // While a version is restored the server has closed the socket; typing now would only create edits that land on
+  // top of the restored content after the reconnect, so the editor is read-only until the next sync.
+  const editable = document.permissions.canEdit && !closed && status.state !== 'restoring';
   const title = doc.getText('title');
 
   useEffect(() => {
@@ -149,6 +170,8 @@ export function DocumentView({ document, collabUrl, shareToken, currentUser, men
           publication={publication}
           provider={provider}
           hasUnsyncedChanges={status.hasUnsyncedChanges}
+          restriction={document.permissions.canRestrict ? document.restriction : undefined}
+          onRestrictionChange={() => router.refresh()}
           onPublicationChange={(next) => {
             setPublication(next);
             router.refresh();

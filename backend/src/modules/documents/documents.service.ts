@@ -3,10 +3,10 @@ import type { ConfigType } from '@nestjs/config';
 import { Redis } from 'ioredis';
 import * as Y from 'yjs';
 import { frontendConfig } from '../../config/index.js';
-import { AppException, ErrorCode, NotFoundAppException } from '../../common/exceptions/index.js';
+import { AppException, ErrorCode, ForbiddenAppException, NotFoundAppException } from '../../common/exceptions/index.js';
 import { CACHE_KEYS, CACHE_TTL_SECONDS, REDIS_CACHE, YDOC_FIELDS } from '../../constants/index.js';
 import { Prisma } from '../../generated/prisma/client.js';
-import { WorkspaceRole } from '../../generated/prisma/enums.js';
+import { PageMemberAccess, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { readThroughVersionedCache } from '../../infrastructure/redis/versioned-cache.js';
 import { PlanLimitsService } from '../billing/plan-limits/plan-limits.service.js';
@@ -14,6 +14,7 @@ import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { WorkspaceAccessService } from '../workspaces/access/workspace-access.service.js';
 import { DocumentAccessService, ResolvedDocumentAccess } from './access/document-access.service.js';
+import { DocumentPermissions, stricterCap } from './access/permissions.js';
 import {
   CreateDocumentDto,
   DocumentDto,
@@ -43,6 +44,30 @@ export const documentMetadataSelect = {
 
 type DocumentWithRelations = Prisma.DocumentGetPayload<{ select: typeof documentMetadataSelect }>;
 
+/** Rank of a restriction for comparison: no restriction is the most open. */
+const OPENNESS: Readonly<Record<PageMemberAccess | 'NONE_SET', number>> = { NONE: 0, VIEW: 1, COMMENT: 2, NONE_SET: 3 };
+const openness = (cap: PageMemberAccess | null): number => OPENNESS[cap ?? 'NONE_SET'];
+
+/**
+ * The tree as one user sees it: pages they cannot view are left out, and a visible page whose parent is hidden is
+ * attached to its nearest visible ancestor (or the root), so the tree never reveals titles of hidden pages.
+ */
+export function visibleTree(nodes: readonly TreeNodeDto[], permissions: ReadonlyMap<string, DocumentPermissions>): TreeNodeDto[] {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const visible = (id: string) => permissions.get(id)?.canView ?? false;
+  return nodes
+    .filter((node) => visible(node.id))
+    .map((node) => {
+      let parentId = node.parentId;
+      const seen = new Set<string>();
+      while (parentId && !visible(parentId) && !seen.has(parentId)) {
+        seen.add(parentId);
+        parentId = byId.get(parentId)?.parentId ?? null;
+      }
+      return parentId === node.parentId ? node : Object.assign({}, node, { parentId: parentId && visible(parentId) ? parentId : null });
+    });
+}
+
 export function positionBetween(previous: number | null, next: number | null): number | null {
   if (previous === null && next === null) return 1;
   if (previous === null) return (next as number) - 1;
@@ -68,7 +93,8 @@ export class DocumentsService {
 
   async tree(userId: string, workspaceId: string): Promise<TreeNodeDto[]> {
     await this.workspaceAccess.requireMember(userId, workspaceId);
-    return readThroughVersionedCache(
+    // The full tree is cached per workspace (shared by all members); what one member may see is applied after.
+    const nodes = await readThroughVersionedCache(
       this.redis,
       {
         versionKey: CACHE_KEYS.treeVersion(workspaceId),
@@ -77,6 +103,8 @@ export class DocumentsService {
       },
       () => this.loadTree(workspaceId),
     );
+    const access = await this.access.workspacePermissions(userId, workspaceId, nodes);
+    return access.seesEverything ? nodes : visibleTree(nodes, access.permissions);
   }
 
   private async loadTree(workspaceId: string): Promise<TreeNodeDto[]> {
@@ -90,6 +118,7 @@ export class DocumentsService {
         icon: true,
         position: true,
         updatedAt: true,
+        memberAccess: true,
         publication: { select: { slug: true } },
       },
     });
@@ -100,6 +129,7 @@ export class DocumentsService {
       icon: d.icon,
       position: d.position,
       isPublished: d.publication !== null,
+      memberAccess: d.memberAccess,
       updatedAt: d.updatedAt.toISOString(),
     }));
   }
@@ -117,6 +147,7 @@ export class DocumentsService {
             icon: true,
             position: true,
             updatedAt: true,
+            memberAccess: true,
             publication: { select: { slug: true } },
           },
         },
@@ -138,6 +169,7 @@ export class DocumentsService {
         icon: s.document.icon,
         position: s.document.position,
         isPublished: s.document.publication !== null,
+        memberAccess: s.document.memberAccess,
         updatedAt: s.document.updatedAt.toISOString(),
         level: s.level,
       }));
@@ -149,21 +181,31 @@ export class DocumentsService {
       where: { workspaceId, deletedAt: { not: null } },
       orderBy: { deletedAt: 'desc' },
       take: 200,
-      select: { id: true, parentId: true, title: true, icon: true, position: true, updatedAt: true },
+      select: { id: true, parentId: true, title: true, icon: true, position: true, updatedAt: true, memberAccess: true },
     });
-    return documents.map((d) => ({
+    const nodes = documents.map((d) => ({
       id: d.id,
       parentId: d.parentId,
       title: d.title,
       icon: d.icon,
       position: d.position,
       isPublished: false,
+      memberAccess: d.memberAccess,
       updatedAt: d.updatedAt.toISOString(),
     }));
+    const restricted = await this.prisma.document.count({ where: { workspaceId, memberAccess: { not: null } } });
+    if (restricted === 0) return nodes;
+    // Deleted pages keep their place in the tree, so restrictions inherited from (deleted or live) ancestors apply:
+    // only pages this member could restore (manage) are listed.
+    const all = await this.prisma.document.findMany({ where: { workspaceId }, select: { id: true, parentId: true, memberAccess: true } });
+    const access = await this.access.workspacePermissions(userId, workspaceId, all);
+    return nodes.filter((node) => access.permissions.get(node.id)?.canManage);
   }
 
   async create(userId: string, workspaceId: string, dto: CreateDocumentDto): Promise<DocumentDto> {
     await this.workspaceAccess.requireRole(userId, workspaceId, WorkspaceRole.EDITOR);
+    // A subpage inherits the parent's restrictions and shares, so creating one needs edit access to the parent.
+    if (dto.parentId) await this.access.require({ userId, documentId: dto.parentId }, 'edit');
     const title = dto.title ?? '';
     const initial = new Y.Doc();
     if (title) initial.getText(YDOC_FIELDS.TITLE).insert(0, title);
@@ -221,11 +263,21 @@ export class DocumentsService {
     const { workspaceId } = access;
     if (dto.parentId === documentId || dto.afterId === documentId) throw this.invalidMove('A page cannot be placed relative to itself');
 
-    await this.prisma.$transaction(async (tx) => {
+    // The page inherits restrictions and shares from its new ancestors: the target must be editable, and only
+    // OWNER/ADMIN may move a page somewhere its members' access becomes more open than it is now.
+    const target = dto.parentId ? await this.access.require({ userId, documentId: dto.parentId }, 'edit') : null;
+    if (!access.permissions.canRestrict) {
+      const after = stricterCap(target?.inheritedMemberAccess ?? null, access.memberAccess);
+      if (openness(after) > openness(access.inheritedMemberAccess)) {
+        throw new ForbiddenAppException('Only workspace owners and admins can move a page out of a restricted page');
+      }
+    }
+
+    const moved = await this.prisma.$transaction(async (tx) => {
       await this.lockTree(tx, workspaceId);
+      const descendants = await this.subtreeIds(tx, documentId);
       if (dto.parentId) {
         await this.requireActiveParent(tx, workspaceId, dto.parentId);
-        const descendants = await this.subtreeIds(tx, documentId);
         if (descendants.includes(dto.parentId)) throw this.invalidMove('A page cannot be moved into its own subpage');
       }
 
@@ -249,9 +301,12 @@ export class DocumentsService {
         position = positionBetween(index > 0 ? index : null, index < siblings.length ? index + 1 : null) as number;
       }
       await tx.document.update({ where: { id: documentId }, data: { parentId: dto.parentId, position } });
+      return descendants;
     });
 
     await this.notifier.invalidateTree(workspaceId);
+    // Inherited access may have changed for the whole subtree: open sessions re-check their permissions.
+    await this.collabBus.publish({ type: 'access-changed', documentIds: moved });
     this.logger.log({ event: 'document.moved', documentId, parentId: dto.parentId, userId });
     return this.tree(userId, workspaceId);
   }
@@ -327,6 +382,7 @@ export class DocumentsService {
       icon: document.icon,
       contentVersion: document.contentVersion,
       permissions: access.permissions,
+      restriction: { memberAccess: access.memberAccess, inheritedMemberAccess: access.inheritedMemberAccess },
       publication: document.publication
         ? {
             slug: document.publication.slug,
@@ -350,15 +406,8 @@ export class DocumentsService {
     if (!parent) throw new NotFoundAppException('Parent document');
   }
 
-  private async subtreeIds(tx: Tx, rootId: string): Promise<string[]> {
-    const rows = await tx.$queryRaw<{ id: string }[]>`
-      WITH RECURSIVE subtree AS (
-        SELECT id FROM documents WHERE id = ${rootId}::uuid
-        UNION ALL
-        SELECT d.id FROM documents d JOIN subtree s ON d.parent_id = s.id
-      )
-      SELECT id FROM subtree`;
-    return rows.map((r) => r.id);
+  private subtreeIds(tx: Tx, rootId: string): Promise<string[]> {
+    return this.access.subtreeIds(rootId, tx);
   }
 
   private invalidMove(message: string): AppException {

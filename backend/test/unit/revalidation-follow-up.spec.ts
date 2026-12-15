@@ -15,6 +15,8 @@ function setup() {
     redis as unknown as Redis,
     { add: vi.fn() } as unknown as Queue,
     queue as unknown as Queue,
+    { add: vi.fn() } as unknown as Queue,
+    { add: vi.fn() } as unknown as Queue,
   );
   return { notifier, queue, redis };
 }

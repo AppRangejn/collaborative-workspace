@@ -13,9 +13,11 @@ function setup(compactionThreshold = 100) {
   const db = fakeDatabase({
     document: new FakeTable([['id']]),
     documentState: new FakeTable([['documentId']]),
-    documentUpdate: new FakeTable([['documentId', 'updateHash']], () => ({ id: ++updateId })),
+    documentUpdate: new FakeTable([['documentId', 'updateHash']], () => ({ id: BigInt(++updateId) })),
+    user: new FakeTable([['id']]),
   });
-  db.document.insert({ id: DOCUMENT_ID, workspaceId: 'ws-1', title: 'Doc', contentVersion: 0 });
+  db.document.insert({ id: DOCUMENT_ID, workspaceId: 'ws-1', title: 'Doc', contentVersion: 0, lastEditedById: null });
+  for (const id of ['user-1', 'user-a', 'user-b']) db.user.insert({ id });
   const store = new CrdtStoreService(db as unknown as PrismaService, {
     persistDebounceMs: 0,
     compactionThreshold,
@@ -47,25 +49,39 @@ describe('CrdtStoreService', () => {
     ctx = setup();
   });
 
-  it('persists an update and its projection, bumping the content version', async () => {
+  it('the flush only appends to the log: no lock, no read of the document or its state', async () => {
     const session = editingSession();
     session.type('first');
-    const change = await ctx.store.persist(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), 'user-1');
+    const appended = await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), 'user-1');
 
-    expect(change).toMatchObject({ stored: true, contentVersion: 1 });
-    expect(ctx.db.document.rows[0]).toMatchObject({ contentText: 'first', lastEditedById: 'user-1' });
+    expect(appended).toEqual({ documentId: DOCUMENT_ID, stored: true });
+    expect(ctx.db.documentUpdate.rows).toHaveLength(1);
+    expect(ctx.db.documentUpdate.rows[0]).toMatchObject({ editorId: 'user-1' });
+    expect(ctx.db.queries).toEqual([]);
+    expect(ctx.db.document.rows[0]).toMatchObject({ contentVersion: 0, lastEditedById: null });
   });
 
-  it('the same update delivered twice is stored once and does not bump the version again', async () => {
+  it('the background projection builds title/text/blocks from the log and bumps the content version', async () => {
+    const session = editingSession();
+    session.type('first');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), 'user-1');
+
+    const result = await ctx.store.project(DOCUMENT_ID);
+    expect(result).toMatchObject({ contentChanged: true, titleChanged: false, contentVersion: 1, workspaceId: 'ws-1' });
+    expect(ctx.db.document.rows[0]).toMatchObject({ contentText: 'first', lastEditedById: 'user-1' });
+    expect(ctx.db.queries.some((query) => query.includes('pg_advisory_xact_lock'))).toBe(true);
+
+    const again = await ctx.store.project(DOCUMENT_ID);
+    expect(again).toMatchObject({ contentChanged: false, contentVersion: 1 });
+  });
+
+  it('the same update delivered twice is stored once', async () => {
     const session = editingSession();
     session.type('only once');
     const update = Y.encodeStateAsUpdate(session.doc);
 
-    const first = await ctx.store.persist(DOCUMENT_ID, update, 'user-1');
-    const second = await ctx.store.persist(DOCUMENT_ID, update, 'user-1');
-
-    expect(first.stored).toBe(true);
-    expect(second).toMatchObject({ stored: false, contentVersion: first.contentVersion, titleChanged: false });
+    expect((await ctx.store.append(DOCUMENT_ID, update, 'user-1')).stored).toBe(true);
+    expect((await ctx.store.append(DOCUMENT_ID, update, 'user-1')).stored).toBe(false);
     expect(ctx.db.documentUpdate.rows).toHaveLength(1);
   });
 
@@ -73,26 +89,47 @@ describe('CrdtStoreService', () => {
     const session = editingSession();
     session.type('a');
     session.type('b');
-    for (const update of session.updates) {
-      await ctx.store.persist(DOCUMENT_ID, update, null);
-    }
+    for (const update of session.updates) await ctx.store.append(DOCUMENT_ID, update, null);
     const loaded = await ctx.store.load(DOCUMENT_ID);
     expect(loaded.pendingUpdates).toBe(session.updates.length);
     expect(loaded.doc.getXmlFragment(YDOC_FIELDS.CONTENT).toJSON()).toBe(session.doc.getXmlFragment(YDOC_FIELDS.CONTENT).toJSON());
   });
 
   it('compaction folds the log into a single state without changing the document', async () => {
-    ctx = setup(3);
     const session = editingSession();
     for (const word of ['one', 'two', 'three', 'four']) session.type(word);
-    for (const update of session.updates) {
-      await ctx.store.persist(DOCUMENT_ID, update, null);
-    }
+    for (const update of session.updates) await ctx.store.append(DOCUMENT_ID, update, null);
 
+    expect((await ctx.store.project(DOCUMENT_ID))?.pendingUpdates).toBe(session.updates.length);
+    expect(await ctx.store.compact(DOCUMENT_ID)).toBe(session.updates.length);
     expect(ctx.db.documentState.rows).toHaveLength(1);
-    expect(ctx.db.documentUpdate.rows.length).toBeLessThan(3);
+    expect(ctx.db.documentUpdate.rows).toHaveLength(0);
     const loaded = await ctx.store.load(DOCUMENT_ID);
     expect(extractDocumentContent(loaded.doc).text).toBe('one\ntwo\nthree\nfour');
+  });
+
+  it('compaction deletes exactly the rows it merged, so an update committed late (smaller id) is kept', async () => {
+    const session = editingSession();
+    session.type('merged');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), null);
+
+    // Simulate a concurrent append that becomes visible only after compaction read the log: it is inserted with a
+    // smaller id than the merged row and must survive the delete.
+    const late = editingSession();
+    late.type('late');
+    const originalFindMany = ctx.db.documentUpdate.findMany;
+    ctx.db.documentUpdate.findMany = async (args) => {
+      const rows = await originalFindMany(args);
+      ctx.db.documentUpdate.rows.unshift({ id: 0n, documentId: DOCUMENT_ID, update: Buffer.from(Y.encodeStateAsUpdate(late.doc)), updateHash: 'late', editorId: null });
+      ctx.db.documentUpdate.findMany = originalFindMany;
+      return rows;
+    };
+    await ctx.store.compact(DOCUMENT_ID);
+
+    expect(ctx.db.documentUpdate.rows.map((row) => row.updateHash)).toEqual(['late']);
+    const loaded = await ctx.store.load(DOCUMENT_ID);
+    expect(extractDocumentContent(loaded.doc).text).toContain('late');
+    expect(extractDocumentContent(loaded.doc).text).toContain('merged');
   });
 
   it('builds the projection from the stored log, so a lagging instance cannot overwrite newer content', async () => {
@@ -102,7 +139,7 @@ describe('CrdtStoreService', () => {
     Y.applyUpdate(lagging, Y.encodeStateAsUpdate(first.doc));
     first.type('newer edit on A');
 
-    await ctx.store.persist(DOCUMENT_ID, Y.encodeStateAsUpdate(first.doc), 'user-a');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(first.doc), 'user-a');
     const laggingEdits: Uint8Array[] = [];
     lagging.on('update', (update: Uint8Array) => laggingEdits.push(update));
     const paragraph = new Y.XmlElement('paragraph');
@@ -110,11 +147,25 @@ describe('CrdtStoreService', () => {
     text.insert(0, 'from instance B');
     paragraph.insert(0, [text]);
     lagging.getXmlFragment(YDOC_FIELDS.CONTENT).push([paragraph]);
-    await ctx.store.persist(DOCUMENT_ID, Y.mergeUpdates(laggingEdits), 'user-b');
+    await ctx.store.append(DOCUMENT_ID, Y.mergeUpdates(laggingEdits), 'user-b');
+    await ctx.store.project(DOCUMENT_ID);
 
     const projected = ctx.db.document.rows[0]!.contentText as string;
     expect(projected).toContain('newer edit on A');
     expect(projected).toContain('from instance B');
+    expect(ctx.db.document.rows[0]!.lastEditedById).toBe('user-b');
+  });
+
+  it('a deleted author does not break the projection', async () => {
+    const session = editingSession();
+    session.type('orphan');
+    await ctx.store.append(DOCUMENT_ID, Y.encodeStateAsUpdate(session.doc), 'deleted-user');
+    await expect(ctx.store.project(DOCUMENT_ID)).resolves.toMatchObject({ contentChanged: true });
+    expect(ctx.db.document.rows[0]!.lastEditedById).toBeNull();
+  });
+
+  it('a missing document yields no projection', async () => {
+    await expect(ctx.store.project('gone')).resolves.toBeNull();
   });
 
   it('a deeply nested list is stored and its projection stops at the extraction depth limit', async () => {
@@ -132,8 +183,8 @@ describe('CrdtStoreService', () => {
       }
     });
 
-    const change = await ctx.store.persist(DOCUMENT_ID, Y.mergeUpdates(updates), 'user-1');
-    expect(change.stored).toBe(true);
+    expect((await ctx.store.append(DOCUMENT_ID, Y.mergeUpdates(updates), 'user-1')).stored).toBe(true);
+    await ctx.store.project(DOCUMENT_ID);
     const blocks = ctx.db.document.rows[0]!.contentBlocks as { items: unknown[] }[];
     expect(blocks[0]!.items.length).toBe(MAX_EXTRACT_DEPTH);
   });

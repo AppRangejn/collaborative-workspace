@@ -1,7 +1,8 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Transform } from 'class-transformer';
-import { IsOptional, IsString, IsUUID, Length, MaxLength, ValidateIf } from 'class-validator';
+import { IsEnum, IsOptional, IsString, IsUUID, Length, MaxLength, ValidateIf } from 'class-validator';
 import { CONTENT_LIMITS } from '../../../constants/index.js';
+import { PageMemberAccess } from '../../../generated/prisma/enums.js';
 
 const trim = ({ value }: { value: unknown }) => (typeof value === 'string' ? value.trim() : value);
 
@@ -56,6 +57,34 @@ export class DocumentPermissionsDto {
 
   @ApiProperty()
   canManage: boolean;
+
+  @ApiProperty({ description: 'Workspace OWNER/ADMIN: may restrict the page below the members\' roles' })
+  canRestrict: boolean;
+}
+
+export class SetMemberAccessDto {
+  @ApiProperty({
+    enum: PageMemberAccess,
+    enumName: 'PageMemberAccess',
+    nullable: true,
+    description: 'The most workspace members get from their role on this page and its subpages; null removes the restriction',
+  })
+  @ValidateIf((_o, value) => value !== null)
+  @IsEnum(PageMemberAccess)
+  memberAccess: PageMemberAccess | null;
+}
+
+export class MemberAccessDto {
+  @ApiProperty({ enum: PageMemberAccess, enumName: 'PageMemberAccess', nullable: true, description: 'Set on this page' })
+  memberAccess: PageMemberAccess | null;
+
+  @ApiProperty({
+    enum: PageMemberAccess,
+    enumName: 'PageMemberAccess',
+    nullable: true,
+    description: 'What applies: the strictest restriction on this page or an ancestor',
+  })
+  inheritedMemberAccess: PageMemberAccess | null;
 }
 
 export class PublicationInfoDto {
@@ -99,6 +128,9 @@ export class DocumentDto {
   @ApiProperty({ type: DocumentPermissionsDto })
   permissions: DocumentPermissionsDto;
 
+  @ApiProperty({ type: MemberAccessDto })
+  restriction: MemberAccessDto;
+
   @ApiProperty({ type: PublicationInfoDto, nullable: true })
   publication: PublicationInfoDto | null;
 
@@ -133,6 +165,9 @@ export class TreeNodeDto {
 
   @ApiProperty()
   isPublished: boolean;
+
+  @ApiProperty({ enum: PageMemberAccess, enumName: 'PageMemberAccess', nullable: true, description: 'Restriction set on this page' })
+  memberAccess: PageMemberAccess | null;
 
   @ApiProperty({ type: String, format: 'date-time' })
   updatedAt: string;

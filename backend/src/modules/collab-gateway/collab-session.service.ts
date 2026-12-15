@@ -20,6 +20,7 @@ import {
   COLLAB_PERSIST_MAX_WAIT_MS,
   COLLAB_PUBLISH_BATCH_MS,
   COLLAB_REMOTE_CONFIRM_MS,
+  COLLAB_RESTORE_LOCK_MS,
   COLLAB_SESSION_IDLE_MS,
   WS_CLOSE,
 } from '../../constants/index.js';
@@ -57,31 +58,60 @@ export interface CollabConnection {
   inbound?: { messages: TokenBucket; bytes: TokenBucket };
 }
 
+/** One open document on this gateway instance, shared by all of its local connections. */
 interface Session {
   documentId: string;
   workspaceId: string;
+  /** In-memory CRDT state; the database log (`document_updates`) is the durable copy. */
   doc: Y.Doc;
+  /** Cheap running estimate of the encoded document size, re-measured exactly only near the limit. */
   approxBytes: number;
   awareness: awarenessProtocol.Awareness;
   connections: Map<WebSocket, CollabConnection>;
+  /** Which connection owns each awareness client id, so a client can neither spoof nor remove other cursors. */
   awarenessOwners: Map<number, CollabConnection>;
+  /** Local edits already published to other instances and waiting for the next flush to the database. */
   pending: Uint8Array[];
+  /** Local edits not yet published: batched for COLLAB_PUBLISH_BATCH_MS into one bus message. */
   outgoing: Uint8Array[];
   publishTimer: NodeJS.Timeout | null;
+  /**
+   * "Remote pending": edits received from another instance over the bus that the other instance has not yet
+   * confirmed as persisted (`updates-persisted`), keyed by the SHA-256 of the update. If that instance dies before
+   * its flush, the edit would exist only in memory here; after COLLAB_REMOTE_CONFIRM_MS we persist it ourselves.
+   * Appending is idempotent (unique update hash), so both instances persisting the same update is harmless.
+   */
   remotePending: Map<string, { update: Uint8Array; receivedAt: number }>;
   remoteTimer: NodeJS.Timeout | null;
   pendingEditorId: string | null;
+  /** When the oldest unsaved local edit arrived: caps the debounce at COLLAB_PERSIST_MAX_WAIT_MS under constant typing. */
   firstPendingAt: number | null;
   flushTimer: NodeJS.Timeout | null;
   idleTimer: NodeJS.Timeout | null;
+  /** Tail of the flush chain: flushes of one session run strictly one after another. */
   flushing: Promise<void>;
+  /** True while an append is in flight; a sync answer sent meanwhile cannot claim its content is stored. */
   saving: boolean;
   lastSnapshotAt: number;
+  /** Epoch ms until which a version restore holds the document: no connections are accepted meanwhile. */
+  restoringUntil: number;
   closed: boolean;
   closeCode: number;
   closeReason: string;
 }
 
+/**
+ * Real-time editing sessions of the collab gateway.
+ *
+ * Every instance keeps its own Y.Doc per open document and exchanges edits with other instances over Redis
+ * pub/sub (`CollabBusService`). Edits are persisted by appending them to `document_updates` (debounced flush); the
+ * title/text projection, search, tree and public pages are derived later by background jobs.
+ *
+ * Limits that protect the process: per-connection token buckets for inbound messages and bytes (also while the
+ * session is loading), a maximum document size (COLLAB_MAX_DOCUMENT_BYTES), a maximum send buffer per socket
+ * (slow consumers are dropped instead of growing memory) and a global cap on concurrent flushes (`flushLimiter`)
+ * so a burst of documents cannot exhaust the database pool.
+ */
 @Injectable()
 export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(CollabSessionService.name);
@@ -109,6 +139,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     this.bus.on('documents-deleted', (event) => this.onDocumentsDeleted(event));
     this.bus.on('access-changed', (event) => this.onAccessChanged(event));
     this.bus.on('sync-request', (event) => this.onSyncRequest(event));
+    this.bus.on('restore-finished', (event) => this.onRestoreFinished(event));
   }
 
   async onModuleDestroy(): Promise<void> {
@@ -120,6 +151,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   }
 
   async join(documentId: string, workspaceId: string, connection: CollabConnection): Promise<void> {
+    // Messages that arrive while the document is loading are buffered and replayed after the handshake, within the
+    // same burst limits as later traffic: a client cannot queue unlimited data before the rate limiter is attached.
     const early: Uint8Array[] = [];
     let earlyBytes = 0;
     const bufferEarly = (data: Buffer): void => {
@@ -135,14 +168,23 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     };
     connection.socket.on('message', bufferEarly);
     let session: Session;
+    let restoreLocked: boolean;
     try {
       session = await this.getOrLoad(documentId, workspaceId);
+      // The Redis lock covers instances that had no session when the restore started. The in-memory flag (checked
+      // below, after this await) covers a restore flush-request that arrived while we were waiting here. Everything
+      // after this point runs synchronously, so a later flush-request finds the connection and closes it.
+      restoreLocked = await this.bus.isRestoreLocked(documentId);
     } finally {
       connection.socket.off('message', bufferEarly);
     }
 
     if (session.closed) {
       connection.socket.close(session.closeCode, session.closeReason);
+      return;
+    }
+    if (restoreLocked || session.restoringUntil > Date.now()) {
+      connection.socket.close(WS_CLOSE.RESTORING, 'A version is being restored');
       return;
     }
     if (session.idleTimer) {
@@ -227,6 +269,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       flushing: Promise.resolve(),
       saving: false,
       lastSnapshotAt,
+      restoringUntil: 0,
       closed: false,
       closeCode: 1000,
       closeReason: '',
@@ -240,6 +283,9 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     this.sessions.set(documentId, session);
     this.metrics.sessions.set(this.sessions.size);
     await this.bus.markLive(documentId, true);
+    // "Sync request": instances that already have this document open may hold edits that are not in the database yet
+    // (still debounced). We broadcast our state vector; each of them answers with whatever we are missing
+    // (`onSyncRequest`), so a new session never starts from a state older than what other users already see.
     await this.bus.publish({
       type: 'sync-request',
       documentId,
@@ -251,6 +297,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   }
 
   private onMessage(session: Session, connection: CollabConnection, data: Uint8Array): void {
+    // Limit: messages per second and bytes per second, with bursts; exceeding either closes the socket.
     if (connection.inbound && !(connection.inbound.messages.tryTake() && connection.inbound.bytes.tryTake(data.byteLength))) {
       this.logger.warn({ event: 'collab.inbound_rate_limited', documentId: session.documentId, userId: connection.userId });
       connection.socket.close(WS_CLOSE.RATE_LIMITED, 'Too many messages');
@@ -293,6 +340,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
 
     if (syncType === syncProtocol.messageYjsSyncStep2 || syncType === syncProtocol.messageYjsUpdate) {
       const update = decoding.readVarUint8Array(decoder);
+      // Read-only connections still complete the handshake, but their updates are dropped, never applied.
       if (!connection.canEdit) {
         this.metrics.updatesRejected.inc();
         return;
@@ -309,6 +357,10 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /**
+   * Limit: the document may not grow past COLLAB_MAX_DOCUMENT_BYTES. The running estimate only over-counts
+   * (deleted content still adds bytes), so when it crosses the limit the real size is measured once before refusing.
+   */
   private fitsDocumentLimit(session: Session, incoming: number): boolean {
     if (session.approxBytes + incoming <= COLLAB_MAX_DOCUMENT_BYTES) return true;
     session.approxBytes = Y.encodeStateAsUpdate(session.doc).byteLength;
@@ -324,6 +376,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
       if (connection !== origin) this.send(connection, message);
     }
 
+    // Edits from other instances are persisted by the instance that received them (see `remotePending` for the
+    // fallback), so only local edits are queued for publishing and flushing here.
     if (origin === REMOTE_ORIGIN) return;
 
     const editor = origin && typeof origin === 'object' && 'userId' in origin ? (origin as CollabConnection).userId : null;
@@ -334,6 +388,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     this.scheduleFlush(session);
   }
 
+  /** Publishes batched local edits to other instances and moves them to `pending` for the next flush. */
   private publishOutgoing(session: Session): void {
     if (session.publishTimer) {
       clearTimeout(session.publishTimer);
@@ -380,6 +435,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Debounces flushes while typing, but never delays the oldest unsaved edit by more than COLLAB_PERSIST_MAX_WAIT_MS. */
   private scheduleFlush(session: Session): void {
     if (session.flushTimer) clearTimeout(session.flushTimer);
     const waited = Date.now() - (session.firstPendingAt ?? Date.now());
@@ -393,6 +449,11 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     return result;
   }
 
+  /**
+   * One flush: appends local pending edits, plus remote edits whose owner did not confirm them in time, as a single
+   * merged update. On failure everything is put back and retried later; on success other instances are told which
+   * update hashes are now stored, so they can drop them from their own `remotePending`.
+   */
   private async persistPending(session: Session, includeAllRemote: boolean): Promise<boolean> {
     if (session.flushTimer) {
       clearTimeout(session.flushTimer);
@@ -416,7 +477,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     session.saving = true;
     try {
       change = await this.flushLimiter.run(() =>
-        this.store.persist(
+        this.store.append(
           session.documentId,
           Y.mergeUpdates([...updates, ...unconfirmed.map(([, entry]) => entry.update)]),
           editorId,
@@ -452,12 +513,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     void this.bus.markLive(session.documentId, true).catch(() => undefined);
 
     try {
-      if (change.contentChanged) {
-        await this.notifier.contentChanged(session.documentId, change.workspaceId, {
-          treeChanged: change.titleChanged,
-          publicationSlug: change.publicationSlug,
-        });
-      }
+      // Title/text/blocks, search, tree and public pages are derived in a debounced background job.
+      if (change.stored) await this.notifier.enqueueProjection(session.documentId);
       await this.maybeSnapshot(session);
     } catch (error) {
       this.logger.error({ event: 'collab.after_flush_failed', documentId: session.documentId, error: String(error) });
@@ -465,11 +522,13 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     return true;
   }
 
+  /** Remote edits older than COLLAB_REMOTE_CONFIRM_MS (or all of them when closing the session). */
   private unconfirmedRemote(session: Session, all: boolean): [string, { update: Uint8Array; receivedAt: number }][] {
     const deadline = Date.now() - COLLAB_REMOTE_CONFIRM_MS;
     return [...session.remotePending].filter(([, entry]) => all || entry.receivedAt <= deadline);
   }
 
+  /** Wakes up when the oldest unconfirmed remote edit reaches its deadline, so it is persisted even without typing. */
   private scheduleRemoteCheck(session: Session): void {
     if (session.remoteTimer || session.closed || session.remotePending.size === 0) return;
     const oldest = Math.min(...[...session.remotePending.values()].map((entry) => entry.receivedAt));
@@ -529,6 +588,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     return done;
   }
 
+  /** Closing persists everything, remote pending edits included, with a few retries before giving up loudly. */
   private async finishClose(session: Session, code: number, reason: string): Promise<void> {
     if (session.idleTimer) clearTimeout(session.idleTimer);
     if (session.remoteTimer) clearTimeout(session.remoteTimer);
@@ -570,6 +630,8 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     const update = new Uint8Array(Buffer.from(event.update, 'base64'));
     Y.applyUpdate(session.doc, update, REMOTE_ORIGIN);
     session.approxBytes += update.byteLength;
+    // `stored` updates are already in the database (a restore, or a sync answer from an idle session): nothing to
+    // watch. Everything else is tracked until its sender confirms it was persisted.
     if (event.stored) return;
     session.remotePending.set(sha256Hex(update), { update, receivedAt: Date.now() });
     this.scheduleRemoteCheck(session);
@@ -582,11 +644,17 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     for (const hash of event.hashes) session.remotePending.delete(hash);
   }
 
+  /**
+   * Answers another instance that just opened this document: sends the part of our state it is missing. The answer
+   * is marked `stored` only when this session has nothing unsaved; otherwise the requester treats it as remote
+   * pending and persists it itself if we fail to.
+   */
   private async onSyncRequest(event: CollabEventOf<'sync-request'>): Promise<void> {
     if (event.origin === this.bus.instanceId) return;
     const session = this.sessions.get(event.documentId);
     if (!session || session.closed) return;
     const missing = Y.encodeStateAsUpdate(session.doc, Buffer.from(event.stateVector, 'base64'));
+    // An empty Yjs update encodes to two bytes: the requester is already up to date.
     if (missing.length <= 2) return;
     const stored =
       !session.saving && session.pending.length === 0 && session.outgoing.length === 0 && session.remotePending.size === 0;
@@ -603,8 +671,22 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
   private async onFlushRequest(event: CollabEventOf<'flush-request'>): Promise<void> {
     const session = this.sessions.get(event.documentId);
     if (!session) return;
+    if (event.reason === 'restore') {
+      // Stop editing before the final flush: once the sockets are closed nothing new can arrive, so the flush below
+      // persists everything the restore will be based on. Clients get a non-terminal close code, show "restoring"
+      // and reconnect; joins are refused until the restore finishes (or its lock expires).
+      session.restoringUntil = Date.now() + COLLAB_RESTORE_LOCK_MS;
+      for (const connection of session.connections.values()) {
+        connection.socket.close(WS_CLOSE.RESTORING, 'A version is being restored');
+      }
+    }
     const ok = await this.flushSession(session);
     await this.bus.publish({ type: 'flush-done', requestId: event.requestId, ok });
+  }
+
+  private onRestoreFinished(event: CollabEventOf<'restore-finished'>): void {
+    const session = this.sessions.get(event.documentId);
+    if (session) session.restoringUntil = 0;
   }
 
   private async onDocumentsDeleted(event: CollabEventOf<'documents-deleted'>): Promise<void> {
@@ -710,6 +792,7 @@ export class CollabSessionService implements OnModuleInit, OnModuleDestroy {
     connection.accessTimer = null;
   }
 
+  /** Limit: a socket whose unsent buffer would exceed COLLAB_MAX_BUFFERED_BYTES is dropped (slow consumer). */
   private send(connection: CollabConnection, message: Uint8Array): void {
     if (connection.socket.readyState !== OPEN) return;
     if (connection.socket.bufferedAmount + message.byteLength > COLLAB_MAX_BUFFERED_BYTES) {

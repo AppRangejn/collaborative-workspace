@@ -6,6 +6,7 @@ import { ClsService } from 'nestjs-cls';
 import {
   CACHE_KEYS,
   DEBOUNCE_RELEASE_MARGIN_MS,
+  DOCUMENT_PROJECTION_DEBOUNCE_MS,
   JOBS,
   PAGE_REVALIDATION_DEBOUNCE_MS,
   PAGE_REVALIDATION_FOLLOW_UP_MS,
@@ -16,6 +17,11 @@ import {
 import { PrismaService } from '../../../infrastructure/prisma/prisma.service.js';
 
 export interface IndexDocumentJob {
+  documentId: string;
+  correlationId?: string;
+}
+
+export interface DocumentJob {
   documentId: string;
   correlationId?: string;
 }
@@ -34,7 +40,35 @@ export class ContentChangeNotifier {
     @Inject(REDIS_CACHE) private readonly redis: Redis,
     @InjectQueue(QUEUES.SEARCH_INDEX) private readonly searchQueue: Queue<IndexDocumentJob>,
     @InjectQueue(QUEUES.PAGE_REVALIDATION) private readonly revalidationQueue: Queue<RevalidatePageJob>,
+    @InjectQueue(QUEUES.DOCUMENT_PROJECTION) private readonly projectionQueue: Queue<DocumentJob>,
+    @InjectQueue(QUEUES.DOCUMENT_COMPACTION) private readonly compactionQueue: Queue<DocumentJob>,
   ) {}
+
+  /**
+   * Schedules recomputing the document projection after new updates were appended. Debounced like search indexing:
+   * the deduplication key expires slightly before the delayed job starts, so a flush that lands while the job is
+   * already running schedules a new job instead of being swallowed by the running one.
+   */
+  async enqueueProjection(documentId: string, options: { immediate?: boolean } = {}): Promise<void> {
+    const job = { documentId, correlationId: this.correlationId() };
+    if (options.immediate) {
+      await this.projectionQueue.add(JOBS.PROJECT_DOCUMENT, job);
+      return;
+    }
+    await this.projectionQueue.add(JOBS.PROJECT_DOCUMENT, job, {
+      delay: DOCUMENT_PROJECTION_DEBOUNCE_MS,
+      deduplication: { id: `project:${documentId}`, ttl: DOCUMENT_PROJECTION_DEBOUNCE_MS - DEBOUNCE_RELEASE_MARGIN_MS },
+    });
+  }
+
+  /** One pending compaction per document is enough: it merges whatever the log holds when it runs. */
+  async enqueueCompaction(documentId: string): Promise<void> {
+    await this.compactionQueue.add(
+      JOBS.COMPACT_DOCUMENT,
+      { documentId, correlationId: this.correlationId() },
+      { deduplication: { id: `compact:${documentId}` } },
+    );
+  }
 
   async contentChanged(
     documentId: string,

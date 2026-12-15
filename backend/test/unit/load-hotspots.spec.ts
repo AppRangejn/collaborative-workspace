@@ -16,7 +16,10 @@ function crdtStore() {
     document: new FakeTable([['id']]),
     documentState: new FakeTable([['documentId']]),
     documentUpdate: new FakeTable([['documentId', 'updateHash']], () => ({ id: ++updateId })),
+    user: new FakeTable([['id']]),
   });
+  db.user.insert({ id: 'user-1' });
+  db.user.insert({ id: 'user-2' });
   db.document.insert({ id: 'doc-1', workspaceId: 'ws-1', title: 'Doc', contentVersion: 0, contentHash: null });
   const store = new CrdtStoreService(db as unknown as PrismaService, {
     persistDebounceMs: 0,
@@ -25,6 +28,13 @@ function crdtStore() {
     flushConcurrency: 5,
   });
   return { db, store };
+}
+
+/** Appends an update and runs the background projection, like flush + the projection job. */
+async function persist(store: CrdtStoreService, update: Uint8Array, editorId: string | null) {
+  const appended = await store.append('doc-1', update, editorId);
+  const projected = await store.project('doc-1');
+  return { ...appended, ...projected };
 }
 
 function paragraph(doc: Y.Doc, text: string): void {
@@ -41,7 +51,7 @@ describe('CrdtStoreService skips rewriting an unchanged projection', () => {
     const doc = new Y.Doc();
     doc.getText(YDOC_FIELDS.TITLE).insert(0, 'Doc');
     paragraph(doc, 'hello');
-    const first = await store.persist('doc-1', Y.encodeStateAsUpdate(doc), 'user-1');
+    const first = await persist(store, Y.encodeStateAsUpdate(doc), 'user-1');
     expect(first).toMatchObject({ stored: true, contentChanged: true, contentVersion: 1 });
 
     const before = Y.encodeStateVector(doc);
@@ -51,7 +61,7 @@ describe('CrdtStoreService skips rewriting an unchanged projection', () => {
       content.delete(content.length - 1, 1);
     });
     const updateSpy = vi.spyOn(db.document, 'update');
-    const noop = await store.persist('doc-1', Y.encodeStateAsUpdate(doc, before), 'user-2');
+    const noop = await persist(store, Y.encodeStateAsUpdate(doc, before), 'user-2');
 
     expect(noop).toMatchObject({ stored: true, contentChanged: false, titleChanged: false, contentVersion: 1 });
     expect(updateSpy).not.toHaveBeenCalled();
@@ -64,12 +74,12 @@ describe('CrdtStoreService skips rewriting an unchanged projection', () => {
     const doc = new Y.Doc();
     doc.getText(YDOC_FIELDS.TITLE).insert(0, 'Doc');
     paragraph(doc, 'one');
-    await store.persist('doc-1', Y.encodeStateAsUpdate(doc), null);
-    await store.persist('doc-1', Y.encodeStateAsUpdate(doc), null);
+    await persist(store, Y.encodeStateAsUpdate(doc), null);
+    await persist(store, Y.encodeStateAsUpdate(doc), null);
 
     const before = Y.encodeStateVector(doc);
     paragraph(doc, 'two');
-    const change = await store.persist('doc-1', Y.encodeStateAsUpdate(doc, before), 'user-1');
+    const change = await persist(store, Y.encodeStateAsUpdate(doc, before), 'user-1');
 
     expect(change).toMatchObject({ contentChanged: true, contentVersion: 2 });
     expect(db.document.rows[0]?.contentText).toContain('two');
@@ -80,11 +90,11 @@ describe('CrdtStoreService skips rewriting an unchanged projection', () => {
     const doc = new Y.Doc();
     doc.getText(YDOC_FIELDS.TITLE).insert(0, 'Doc');
     paragraph(doc, 'body');
-    await store.persist('doc-1', Y.encodeStateAsUpdate(doc), null);
+    await persist(store, Y.encodeStateAsUpdate(doc), null);
 
     const before = Y.encodeStateVector(doc);
     doc.getText(YDOC_FIELDS.TITLE).insert(3, ' v2');
-    const change = await store.persist('doc-1', Y.encodeStateAsUpdate(doc, before), null);
+    const change = await persist(store, Y.encodeStateAsUpdate(doc, before), null);
 
     expect(change).toMatchObject({ contentChanged: true, titleChanged: true, contentVersion: 2 });
   });
@@ -92,27 +102,19 @@ describe('CrdtStoreService skips rewriting an unchanged projection', () => {
 
 const metric = () => ({ inc: () => undefined, dec: () => undefined, set: () => undefined, startTimer: () => () => undefined });
 
-function sessionService(options: { contentChanged?: boolean; access?: object } = {}) {
+function sessionService(options: { stored?: boolean; access?: object } = {}) {
   const handlers = new Map<string, ((event: CollabEvent) => unknown)[]>();
-  const notifier = { contentChanged: vi.fn(() => Promise.resolve()) };
+  const notifier = { enqueueProjection: vi.fn(() => Promise.resolve()) };
   const store = {
     load: () => Promise.resolve({ doc: new Y.Doc(), pendingUpdates: 0 }),
-    persist: (documentId: string) =>
-      Promise.resolve({
-        documentId,
-        workspaceId: 'ws-1',
-        contentVersion: 1,
-        titleChanged: false,
-        contentChanged: options.contentChanged ?? true,
-        stored: true,
-        publicationSlug: null,
-      }),
+    append: (documentId: string) => Promise.resolve({ documentId, stored: options.stored ?? true }),
   };
   const bus = {
     instanceId: 'a',
     on: (type: string, handler: (event: CollabEvent) => unknown) => handlers.set(type, [...(handlers.get(type) ?? []), handler]),
     publish: () => Promise.resolve(),
     markLive: () => Promise.resolve(),
+    isRestoreLocked: () => Promise.resolve(false),
   };
   const service = new CollabSessionService(
     store as never,
@@ -147,20 +149,21 @@ describe('CollabSessionService after a flush', () => {
   beforeEach(() => vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] }));
   afterEach(() => vi.useRealTimers());
 
-  it('does not enqueue indexing or revalidation when the projection did not change', async () => {
-    const { service, notifier } = sessionService({ contentChanged: false });
+  it('does not schedule a projection when the update was already in the log', async () => {
+    const { service, notifier } = sessionService({ stored: false });
     const session = await open(service);
     session.doc.getText('t').insert(0, 'x');
     await service.flush('doc-1');
-    expect(notifier.contentChanged).not.toHaveBeenCalled();
+    expect(notifier.enqueueProjection).not.toHaveBeenCalled();
   });
 
-  it('notifies about a changed projection', async () => {
-    const { service, notifier } = sessionService({ contentChanged: true });
+  it('schedules a debounced projection after storing a new update', async () => {
+    const { service, notifier } = sessionService({ stored: true });
     const session = await open(service);
     session.doc.getText('t').insert(0, 'x');
     await service.flush('doc-1');
-    expect(notifier.contentChanged).toHaveBeenCalledTimes(1);
+    expect(notifier.enqueueProjection).toHaveBeenCalledTimes(1);
+    expect(notifier.enqueueProjection).toHaveBeenCalledWith('doc-1');
   });
 });
 
@@ -222,7 +225,9 @@ describe('access re-check in collab sessions', () => {
 describe('DocumentAccessService.permissionsAmong', () => {
   it('resolves members and direct shares for many users with three queries', async () => {
     const prisma = {
-      document: { findUnique: vi.fn(() => Promise.resolve({ workspaceId: 'ws-1', deletedAt: null })) },
+      $queryRaw: vi.fn(() =>
+        Promise.resolve([{ id: 'doc-1', workspace_id: 'ws-1', deleted_at: null, member_access: null, share_level: null }]),
+      ),
       workspaceMember: { findMany: vi.fn(() => Promise.resolve([{ userId: 'editor', role: WorkspaceRole.EDITOR }])) },
       documentShare: { findMany: vi.fn(() => Promise.resolve([{ userId: 'guest', level: DocumentAccessLevel.COMMENT }])) },
     };

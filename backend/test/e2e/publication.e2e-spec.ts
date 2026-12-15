@@ -58,6 +58,7 @@ describe('publish → public page is served with up-to-date content', () => {
 
     const page = await anonymous.get<PublicPageBody>(`/public/pages/${slug}`);
     expect(page.status).toBe(200);
+    expect((await anonymous.head(`/public/pages/${slug}`)).status).toBe(200);
     expect(page.body.title).toBe('Release notes');
     expect(pageText(page.body)).toContain('First version');
   });
@@ -96,6 +97,8 @@ describe('publish → public page is served with up-to-date content', () => {
 
     const page = await anonymous.get<ApiError>(`/public/pages/${slug}`);
     expect(page.status).toBe(404);
+    // The Next.js middleware probes existence with HEAD to answer unknown slugs with a real 404.
+    expect((await anonymous.head(`/public/pages/${slug}`)).status).toBe(404);
     await waitFor(() => stack.revalidation.calls.slice(callsBefore).some((c) => c.slug === slug), {
       message: 'revalidation on unpublish',
     });

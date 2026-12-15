@@ -16,14 +16,21 @@ export interface LoadedDocument {
   pendingUpdates: number;
 }
 
-export interface PersistedChange {
+export interface AppendedUpdate {
+  documentId: string;
+  /** false when the very same update (same bytes) was already in the log: a redelivery, nothing new was stored. */
+  stored: boolean;
+}
+
+export interface ProjectionResult {
   documentId: string;
   workspaceId: string;
   contentVersion: number;
-  titleChanged: boolean;
   contentChanged: boolean;
-  stored: boolean;
+  titleChanged: boolean;
   publicationSlug: string | null;
+  /** Incremental updates still in the log; the caller schedules compaction when this passes the threshold. */
+  pendingUpdates: number;
 }
 
 function projectionHash(content: DocumentContent): string {
@@ -32,6 +39,20 @@ function projectionHash(content: DocumentContent): string {
 
 const CRDT_TX_OPTIONS = { maxWait: COLLAB_TX_MAX_WAIT_MS, timeout: COLLAB_TX_TIMEOUT_MS };
 
+/**
+ * Persistence of the Yjs document: an append-only log of updates (`document_updates`) on top of a compacted
+ * state (`document_states`).
+ *
+ * Locking model:
+ * - `append` is the only thing on the editing write path. It is one INSERT with no row lock and no read of the
+ *   document state, so concurrent flushes from several gateway instances never wait for each other.
+ * - `project` (title/text/blocks for search, the tree and public pages) and `compact` run in background jobs. Both
+ *   take the same per-document transaction-scoped advisory lock, so they never interleave: a projection never reads
+ *   a state that a compaction is halfway through replacing, and two projections finish in start order.
+ * - Because appends take no lock, update ids are not committed in id order (id 100 may commit after id 101). The
+ *   log is therefore never treated as "complete up to id N": compaction deletes exactly the rows it merged, and a
+ *   late row simply stays in the log and is applied on the next load (Yjs updates are idempotent and commutative).
+ */
 @Injectable()
 export class CrdtStoreService {
   private readonly logger = new Logger(CrdtStoreService.name);
@@ -41,7 +62,13 @@ export class CrdtStoreService {
     @Inject(collabConfig.KEY) private readonly config: ConfigType<typeof collabConfig>,
   ) {}
 
+  get compactionThreshold(): number {
+    return this.config.compactionThreshold;
+  }
+
   async load(documentId: string): Promise<LoadedDocument> {
+    // One REPEATABLE READ snapshot for both reads: a compaction committing in between cannot make us read the old
+    // state together with an already shortened log.
     const [state, updates] = await this.prisma.$transaction(
       [
         this.prisma.documentState.findUnique({ where: { documentId }, select: { state: true } }),
@@ -60,10 +87,26 @@ export class CrdtStoreService {
     return { doc, pendingUpdates: updates.length };
   }
 
-  async persist(documentId: string, update: Uint8Array, editorId: string | null): Promise<PersistedChange> {
+  /**
+   * The flush write path: append one (merged) update to the log. Idempotent per update bytes thanks to the unique
+   * (document_id, update_hash) index, so a redelivered update is not stored twice.
+   */
+  async append(documentId: string, update: Uint8Array, editorId: string | null): Promise<AppendedUpdate> {
+    const { count } = await this.prisma.documentUpdate.createMany({
+      data: [{ documentId, update: Buffer.from(update), updateHash: sha256Hex(update), editorId }],
+      skipDuplicates: true,
+    });
+    return { documentId, stored: count > 0 };
+  }
+
+  /**
+   * Recomputes the stored projection from the persisted log. Runs in a debounced background job, never on the
+   * editing path. Returns null when the document no longer exists.
+   */
+  async project(documentId: string): Promise<ProjectionResult | null> {
     return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
-      const before = await tx.document.findUniqueOrThrow({
+      await this.lockDocument(tx, documentId);
+      const before = await tx.document.findUnique({
         where: { id: documentId },
         select: {
           workspaceId: true,
@@ -73,29 +116,16 @@ export class CrdtStoreService {
           publication: { select: { slug: true } },
         },
       });
-      const publicationSlug = before.publication?.slug ?? null;
-      const { count } = await tx.documentUpdate.createMany({
-        data: [{ documentId, update: Buffer.from(update), updateHash: sha256Hex(update) }],
-        skipDuplicates: true,
-      });
-      if (count === 0) {
-        return {
-          documentId,
-          workspaceId: before.workspaceId,
-          contentVersion: before.contentVersion,
-          titleChanged: false,
-          contentChanged: false,
-          stored: false,
-          publicationSlug,
-        };
-      }
+      if (!before) return null;
 
       const { doc, updates } = await this.loadInTransaction(tx, documentId);
       try {
         const content = this.safeExtract(documentId, doc);
         const contentHash = content ? projectionHash(content) : null;
-        const contentChanged =
-          content !== null && (contentHash !== before.contentHash || content.title !== before.title);
+        const contentChanged = content !== null && (contentHash !== before.contentHash || content.title !== before.title);
+        // The author of the newest logged update that carries one; after a compaction the log may be empty, and
+        // the previous value is kept.
+        const editorId = await this.existingUser(tx, updates.findLast((u) => u.editorId !== null)?.editorId ?? null);
         let contentVersion = before.contentVersion;
         if (contentChanged) {
           const updated = await tx.document.update({
@@ -111,18 +141,17 @@ export class CrdtStoreService {
             select: { contentVersion: true },
           });
           contentVersion = updated.contentVersion;
-        } else if (content === null && editorId) {
-          await tx.document.update({ where: { id: documentId }, data: { lastEditedById: editorId }, select: { id: true } });
         }
-        if (updates.length >= this.config.compactionThreshold) await this.compactInTransaction(tx, documentId, doc, updates);
+        // An edit that leaves the visible content unchanged (typed and undone, formatting toggled back) writes
+        // nothing: the document row, its version and `lastEditedById` stay as they are.
         return {
           documentId,
           workspaceId: before.workspaceId,
           contentVersion,
-          titleChanged: contentChanged && before.title !== content.title,
           contentChanged,
-          stored: true,
-          publicationSlug,
+          titleChanged: contentChanged && before.title !== content.title,
+          publicationSlug: before.publication?.slug ?? null,
+          pendingUpdates: updates.length,
         };
       } finally {
         doc.destroy();
@@ -130,38 +159,54 @@ export class CrdtStoreService {
     }, CRDT_TX_OPTIONS);
   }
 
-  async compact(documentId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM documents WHERE id = ${documentId}::uuid FOR UPDATE`;
+  /** Folds the log into `document_states`. Runs in a background job, see the class comment for the locking. */
+  async compact(documentId: string): Promise<number> {
+    return this.prisma.$transaction(async (tx) => {
+      await this.lockDocument(tx, documentId);
       const { doc, updates } = await this.loadInTransaction(tx, documentId);
       try {
-        await this.compactInTransaction(tx, documentId, doc, updates);
+        const last = updates.at(-1);
+        if (!last) return 0;
+        const merged = Buffer.from(Y.encodeStateAsUpdate(doc));
+        await tx.documentState.upsert({
+          where: { documentId },
+          create: { documentId, state: merged, compactedThroughUpdateId: last.id },
+          update: { state: merged, compactedThroughUpdateId: last.id },
+        });
+        // Delete exactly what was merged: a row with a smaller id that committed after our read is kept.
+        await tx.documentUpdate.deleteMany({ where: { id: { in: updates.map((u) => u.id) } } });
+        this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: updates.length, bytes: merged.length });
+        return updates.length;
       } finally {
         doc.destroy();
       }
     }, CRDT_TX_OPTIONS);
   }
 
-  private async loadInTransaction(tx: Tx, documentId: string): Promise<{ doc: Y.Doc; updates: { id: bigint }[] }> {
-    const [state, updates] = await Promise.all([
-      tx.documentState.findUnique({ where: { documentId }, select: { state: true } }),
-      tx.documentUpdate.findMany({ where: { documentId }, orderBy: { id: 'asc' }, select: { id: true, update: true } }),
-    ]);
+  /** Serializes projection and compaction of one document (released automatically at commit/rollback). */
+  private async lockDocument(tx: Tx, documentId: string): Promise<void> {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`crdt:${documentId}`}, 0))`;
+  }
+
+  private async loadInTransaction(
+    tx: Tx,
+    documentId: string,
+  ): Promise<{ doc: Y.Doc; updates: { id: bigint; editorId: string | null }[] }> {
+    const state = await tx.documentState.findUnique({ where: { documentId }, select: { state: true } });
+    const updates = await tx.documentUpdate.findMany({
+      where: { documentId },
+      orderBy: { id: 'asc' },
+      select: { id: true, update: true, editorId: true },
+    });
     const doc = docFromState(state?.state ?? new Uint8Array(), updates.map((u) => u.update));
     return { doc, updates };
   }
 
-  private async compactInTransaction(tx: Tx, documentId: string, doc: Y.Doc, updates: { id: bigint }[]): Promise<void> {
-    const last = updates.at(-1);
-    if (!last) return;
-    const merged = Buffer.from(Y.encodeStateAsUpdate(doc));
-    await tx.documentState.upsert({
-      where: { documentId },
-      create: { documentId, state: merged, compactedThroughUpdateId: last.id },
-      update: { state: merged, compactedThroughUpdateId: last.id },
-    });
-    await tx.documentUpdate.deleteMany({ where: { documentId, id: { lte: last.id } } });
-    this.logger.log({ event: 'collab.compacted', documentId, mergedUpdates: updates.length, bytes: merged.length });
+  // editor_id has no foreign key (see the migration), so a deleted author must not break the projection.
+  private async existingUser(tx: Tx, userId: string | null): Promise<string | null> {
+    if (!userId) return null;
+    const user = await tx.user.findUnique({ where: { id: userId }, select: { id: true } });
+    return user?.id ?? null;
   }
 
   private safeExtract(documentId: string, doc: Y.Doc): DocumentContent | null {

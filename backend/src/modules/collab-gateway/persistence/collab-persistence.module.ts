@@ -9,7 +9,12 @@ import { DocumentVersionsService } from './document-versions.service.js';
 @Module({
   imports: [
     CollabBusModule,
-    BullModule.registerQueue({ name: QUEUES.SEARCH_INDEX }, { name: QUEUES.PAGE_REVALIDATION }),
+    BullModule.registerQueue(
+      { name: QUEUES.SEARCH_INDEX },
+      { name: QUEUES.PAGE_REVALIDATION },
+      { name: QUEUES.DOCUMENT_PROJECTION },
+      { name: QUEUES.DOCUMENT_COMPACTION },
+    ),
   ],
   providers: [CrdtStoreService, ContentChangeNotifier, DocumentVersionsService],
   exports: [CrdtStoreService, ContentChangeNotifier, DocumentVersionsService, CollabBusModule],

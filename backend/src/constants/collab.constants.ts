@@ -9,6 +9,12 @@ export const COLLAB_CHANNEL = 'collab:events';
 export const collabLiveKey = (documentId: string): string => `collab:live:${documentId}`;
 export const COLLAB_LIVE_TTL_SECONDS = 24 * 60 * 60;
 export const COLLAB_FLUSH_TIMEOUT_MS = 3_000;
+/**
+ * Editing lock held while a version is restored. Joins are refused while the key exists; the TTL bounds the lock
+ * if the API process dies mid-restore.
+ */
+export const collabRestoreLockKey = (documentId: string): string => `collab:restore-lock:${documentId}`;
+export const COLLAB_RESTORE_LOCK_MS = 30_000;
 export const COLLAB_PERSIST_MAX_WAIT_MS = 10_000;
 export const COLLAB_TX_MAX_WAIT_MS = 10_000;
 export const COLLAB_TX_TIMEOUT_MS = 20_000;
@@ -42,4 +48,6 @@ export const WS_CLOSE = {
   PERMISSIONS_CHANGED: 4409,
   DOCUMENT_TOO_LARGE: 4413,
   RATE_LIMITED: 4529,
+  // Outside 4400-4499 on purpose: y-websocket treats that range as permanent, while clients must reconnect here.
+  RESTORING: 4503,
 } as const;

@@ -87,7 +87,7 @@ describe('collab room flushes share a bounded number of database writes', () => 
       peak: 0,
       persisted: [] as string[],
       load: () => Promise.resolve({ doc: new Y.Doc(), pendingUpdates: 0 }),
-      async persist(documentId: string) {
+      async append(documentId: string) {
         store.inFlight++;
         store.peak = Math.max(store.peak, store.inFlight);
         await gate.promise;
@@ -110,13 +110,14 @@ describe('collab room flushes share a bounded number of database writes', () => 
         lastSnapshotAt: () => Promise.resolve(new Date()),
         createSnapshot: () => Promise.resolve(),
       } as never,
-      { contentChanged: () => Promise.resolve() } as never,
+      { contentChanged: () => Promise.resolve(), enqueueProjection: () => Promise.resolve() } as never,
       {} as never,
       {
         instanceId: 'a',
         on: () => undefined,
         publish: () => Promise.resolve(),
         markLive: () => Promise.resolve(),
+        isRestoreLocked: () => Promise.resolve(false),
       } as never,
       {
         sessions: metric(),
@@ -181,7 +182,7 @@ describe('database pool and CRDT transaction settings', () => {
     );
   });
 
-  it('a CRDT write waits for a pool connection longer than the Prisma default', async () => {
+  it('the CRDT projection waits for a pool connection longer than the Prisma default', async () => {
     let updateId = 0;
     const db = fakeDatabase({
       document: new FakeTable([['id']]),
@@ -217,7 +218,8 @@ describe('database pool and CRDT transaction settings', () => {
     const doc = new Y.Doc();
     doc.getText('title').insert(0, 'Doc');
 
-    await store.persist('doc-1', Y.encodeStateAsUpdate(doc), 'user-1');
+    await store.append('doc-1', Y.encodeStateAsUpdate(doc), null);
+    await store.project('doc-1');
 
     expect(options).toContainEqual({
       maxWait: COLLAB_TX_MAX_WAIT_MS,

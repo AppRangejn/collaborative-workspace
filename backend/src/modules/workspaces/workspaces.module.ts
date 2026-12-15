@@ -14,7 +14,7 @@ import { WorkspacesService } from './workspaces.service.js';
     WorkspaceAccessModule,
     PlanLimitsModule,
     CollabPersistenceModule,
-    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }),
+    BullModule.registerQueue({ name: QUEUES.NOTIFICATIONS }, { name: QUEUES.STORAGE_CLEANUP }),
   ],
   controllers: [WorkspacesController, InvitationsController],
   providers: [WorkspacesService, InvitationsService],

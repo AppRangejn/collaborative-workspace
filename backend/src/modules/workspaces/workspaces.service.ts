@@ -1,9 +1,11 @@
+import { InjectQueue } from '@nestjs/bullmq';
 import { Injectable, Logger } from '@nestjs/common';
+import { Queue } from 'bullmq';
 import { ForbiddenAppException, NotFoundAppException } from '../../common/exceptions/index.js';
+import { JOBS, QUEUES } from '../../constants/index.js';
 import { PlanCode, WorkspaceRole } from '../../generated/prisma/enums.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import { publicUserSelect, toUserDto } from '../auth/dto/user.dto.js';
-import { StorageService, UPLOADS_PREFIX } from '../../infrastructure/storage/storage.service.js';
 import { CollabBusService } from '../collab-gateway/bus/collab-bus.service.js';
 import { ContentChangeNotifier } from '../collab-gateway/persistence/content-change.notifier.js';
 import { WorkspaceAccessService } from './access/workspace-access.service.js';
@@ -20,7 +22,7 @@ export class WorkspacesService {
     private readonly access: WorkspaceAccessService,
     private readonly collabBus: CollabBusService,
     private readonly notifier: ContentChangeNotifier,
-    private readonly storage: StorageService,
+    @InjectQueue(QUEUES.STORAGE_CLEANUP) private readonly storageCleanupQueue: Queue,
   ) {}
 
   async create(userId: string, dto: CreateWorkspaceDto): Promise<WorkspaceDto> {
@@ -83,20 +85,22 @@ export class WorkspacesService {
       where: { workspaceId },
       select: { id: true, publication: { select: { slug: true } } },
     });
+    const documentIds = documents.map((d) => d.id);
+    // Before the rows go away: every gateway flushes pending edits of open pages (still valid foreign keys) and
+    // closes their sockets, so no session keeps accepting edits for a page that is about to disappear.
+    await this.collabBus.publish({ type: 'documents-deleted', documentIds });
     await this.prisma.workspace.delete({ where: { id: workspaceId } });
-    await this.collabBus.publish({ type: 'documents-deleted', documentIds: documents.map((d) => d.id) });
+    // Again after the delete, for a client that reconnected in between; its session now fails to load or is closed.
+    await this.collabBus.publish({ type: 'documents-deleted', documentIds });
     const published = documents.flatMap((d) => (d.publication ? [{ documentId: d.id, slug: d.publication.slug }] : []));
     await Promise.all(published.map((p) => this.notifier.enqueueRevalidation(p.documentId, p.slug, { immediate: true })));
-    const removedFiles = await Promise.all([
-      this.storage.deletePrefix(`${workspaceId}/`),
-      this.storage.deletePrefix(`${UPLOADS_PREFIX}${workspaceId}/`),
-    ])
-      .then(([files, uploads]) => files + uploads)
-      .catch((error: unknown) => {
-        this.logger.error({ event: 'storage.workspace_cleanup_failed', workspaceId, error: String(error) });
-        return 0;
-      });
-    this.logger.log({ event: 'workspace.deleted', workspaceId, userId, unpublished: published.length, removedFiles });
+    // Listing and deleting every object of a large workspace can take minutes: the worker does it, with retries.
+    await this.storageCleanupQueue.add(
+      JOBS.CLEANUP_WORKSPACE_STORAGE,
+      { workspaceId },
+      { jobId: `workspace-storage-${workspaceId}` },
+    );
+    this.logger.log({ event: 'workspace.deleted', workspaceId, userId, unpublished: published.length });
   }
 
   async listMembers(userId: string, workspaceId: string): Promise<MemberDto[]> {

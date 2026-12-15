@@ -1,8 +1,7 @@
-import { JwtService } from '@nestjs/jwt';
 import { WebsocketProvider } from 'y-websocket';
 import { WebSocket } from 'ws';
 import * as Y from 'yjs';
-import { AccessTokenService } from '../../../src/modules/auth/tokens/access-token.service.js';
+import { environmentKeys, tokenService } from '../../support/jwt-keys.js';
 import { waitFor } from './wait-for.js';
 
 export interface CollabClient {
@@ -15,7 +14,7 @@ export interface CollabClient {
 }
 
 export async function collabTicket(accessToken: string, documentId: string): Promise<string> {
-  const tokens = new AccessTokenService(new JwtService(), { accessSecret: process.env.JWT_ACCESS_SECRET, accessTtlSeconds: 0 } as never);
+  const tokens = tokenService(environmentKeys(), 0);
   const verified = await tokens.verifyWithExpiry(accessToken);
   if (!verified?.expiresAt) throw new Error('A valid access token is required to issue a collab ticket');
   return (await tokens.signCollabTicket(verified.user, documentId, verified.expiresAt)).ticket;

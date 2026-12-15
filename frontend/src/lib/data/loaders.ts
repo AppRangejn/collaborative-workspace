@@ -13,6 +13,7 @@ import type {
   TreeNode,
   UnreadCount,
   User,
+  UserRef,
   Workspace,
 } from '../api/contracts';
 
@@ -31,6 +32,9 @@ export const getUnreadCount = cache(() => api.get<UnreadCount>('/notifications/u
 export const getNotifications = cache(() => api.get<Notification[]>('/notifications', { query: { limit: 50 } }));
 export const getDocument = cache((documentId: string, shareToken?: string) =>
   api.get<DocumentDetails>(apiPath`/documents/${documentId}`, { shareToken }),
+);
+export const getMentionCandidates = cache((documentId: string, shareToken?: string) =>
+  api.get<UserRef[]>(apiPath`/documents/${documentId}/mention-candidates`, { shareToken }),
 );
 export const searchWorkspace = cache((workspaceId: string, q: string) =>
   api.get<SearchResult[]>(apiPath`/workspaces/${workspaceId}/search`, { query: { q, limit: 30 } }),

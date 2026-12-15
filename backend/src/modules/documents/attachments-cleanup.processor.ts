@@ -1,6 +1,6 @@
 import { InjectQueue, Processor, WorkerHost } from '@nestjs/bullmq';
 import { OnApplicationBootstrap } from '@nestjs/common';
-import { Queue } from 'bullmq';
+import { Job, Queue } from 'bullmq';
 import { JOBS, QUEUES, QUEUE_WORKER_OPTIONS, STORAGE_CLEANUP_EVERY_MS } from '../../constants/index.js';
 import { AttachmentsCleanupService, CleanupResult } from './attachments-cleanup.service.js';
 
@@ -17,7 +17,9 @@ export class AttachmentsCleanupProcessor extends WorkerHost implements OnApplica
     await this.queue.upsertJobScheduler(JOBS.CLEANUP_STORAGE, { every: STORAGE_CLEANUP_EVERY_MS }, { name: JOBS.CLEANUP_STORAGE });
   }
 
-  process(): Promise<CleanupResult> {
+  /** One queue, two jobs: the periodic attachment sweep and removing every file of a deleted workspace. */
+  process(job: Job<{ workspaceId?: string }>): Promise<CleanupResult | number> {
+    if (job.name === JOBS.CLEANUP_WORKSPACE_STORAGE) return this.cleanup.removeWorkspaceFiles(job.data.workspaceId!);
     return this.cleanup.run();
   }
 }

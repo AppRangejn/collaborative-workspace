@@ -4,8 +4,11 @@ import { Job } from 'bullmq';
 import { QUEUES, QUEUE_WORKER_OPTIONS } from '../../constants/index.js';
 import { PrismaService } from '../../infrastructure/prisma/prisma.service.js';
 import type { IndexDocumentJob } from '../collab-gateway/persistence/content-change.notifier.js';
+import { SEARCH_CONFIG } from './search-query.js';
 
 const MAX_INDEXED_CHARS = 500_000;
+/** Trigram matching covers the title and the start of the text, which keeps the trigram index small. */
+const MAX_TRIGRAM_CHARS = 50_000;
 
 @Processor(QUEUES.SEARCH_INDEX, { ...QUEUE_WORKER_OPTIONS, concurrency: 4 })
 export class SearchIndexProcessor extends WorkerHost {
@@ -29,17 +32,19 @@ export class SearchIndexProcessor extends WorkerHost {
     }
 
     const updated = await this.prisma.$executeRaw`
-      INSERT INTO document_search_index (document_id, workspace_id, search_vector, indexed_version, indexed_at)
+      INSERT INTO document_search_index (document_id, workspace_id, search_vector, search_text, indexed_version, indexed_at)
       VALUES (
         ${documentId}::uuid,
         ${document.workspaceId}::uuid,
-        setweight(to_tsvector('simple', ${document.title}), 'A') ||
-          setweight(to_tsvector('simple', ${document.contentText.slice(0, MAX_INDEXED_CHARS)}), 'B'),
+        setweight(to_tsvector(${SEARCH_CONFIG}::regconfig, ${document.title}), 'A') ||
+          setweight(to_tsvector(${SEARCH_CONFIG}::regconfig, ${document.contentText.slice(0, MAX_INDEXED_CHARS)}), 'B'),
+        unaccent(lower(${`${document.title} ${document.contentText.slice(0, MAX_TRIGRAM_CHARS)}`.normalize('NFKC')})),
         ${document.contentVersion},
         now()
       )
       ON CONFLICT (document_id) DO UPDATE
         SET search_vector = EXCLUDED.search_vector,
+            search_text = EXCLUDED.search_text,
             workspace_id = EXCLUDED.workspace_id,
             indexed_version = EXCLUDED.indexed_version,
             indexed_at = now()

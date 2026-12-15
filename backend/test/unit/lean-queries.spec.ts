@@ -60,7 +60,7 @@ describe('document lists read only the columns they show', () => {
 
   it('trash does not load page contents', async () => {
     const findMany = vi.fn((_args: { select?: Record<string, unknown> }) => Promise.resolve([]));
-    await service({ document: { findMany } }).trash('u1', 'ws-1');
+    await service({ document: { findMany, count: () => Promise.resolve(0) } }).trash('u1', 'ws-1');
     const select = findMany.mock.calls[0]![0].select;
     expect(select).toBeDefined();
     expect(select).not.toHaveProperty('contentText');
@@ -110,12 +110,13 @@ describe('user rows are read without the password hash wherever it is not needed
       documentShare: { findMany, upsert: () => Promise.resolve({ level: 'VIEW', createdAt: new Date() }) },
       user: { findUnique },
     };
-    const access = { require: () => Promise.resolve({ workspaceId: 'ws-1' }) };
+    const access = { require: () => Promise.resolve({ workspaceId: 'ws-1' }), subtreeIds: () => Promise.resolve(['doc-1']) };
     const service = new SharingService(
       prisma as never,
       access as never,
       { publish: () => Promise.resolve() } as never,
       { getId: () => 'corr' } as never,
+      {} as never,
       { add: () => Promise.resolve() } as never,
       {} as never,
     );

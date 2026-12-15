@@ -46,6 +46,16 @@ export class AttachmentsCleanupService {
     private readonly planLimits: PlanLimitsService,
   ) {}
 
+  /** Deletes the files and pending uploads of a deleted workspace. Throws on a storage error so the job retries. */
+  async removeWorkspaceFiles(workspaceId: string): Promise<number> {
+    const [files, uploads] = await Promise.all([
+      this.storage.deletePrefix(`${workspaceId}/`),
+      this.storage.deletePrefix(`${UPLOADS_PREFIX}${workspaceId}/`),
+    ]);
+    this.logger.log({ event: 'storage.workspace_files_removed', workspaceId, removedFiles: files + uploads });
+    return files + uploads;
+  }
+
   async run(now = Date.now()): Promise<CleanupResult> {
     const expiredUploads = await this.removeExpiredUploads(new Date(now - PENDING_UPLOAD_TTL_MS));
     const orphanUploads = await this.removeOrphanUploads(new Date(now - PENDING_UPLOAD_TTL_MS));

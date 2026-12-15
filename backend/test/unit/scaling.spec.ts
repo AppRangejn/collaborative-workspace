@@ -49,13 +49,13 @@ describe('local edits are merged before they go to other gateway instances', () 
     const service = new CollabSessionService(
       {
         load: () => Promise.resolve({ doc: new Y.Doc(), pendingUpdates: 0 }),
-        persist: (documentId: string, update: Uint8Array) => {
+        append: (documentId: string, update: Uint8Array) => {
           persisted.push(update);
           return Promise.resolve({ documentId, workspaceId: 'w', contentVersion: 1, titleChanged: false, contentChanged: true, stored: true, publicationSlug: null });
         },
       } as never,
       { lastSnapshotAt: () => Promise.resolve(new Date()), createSnapshot: () => Promise.resolve() } as never,
-      { contentChanged: () => Promise.resolve() } as never,
+      { contentChanged: () => Promise.resolve(), enqueueProjection: () => Promise.resolve() } as never,
       {} as never,
       {
         instanceId: 'a',
@@ -65,6 +65,7 @@ describe('local edits are merged before they go to other gateway instances', () 
           return Promise.resolve();
         },
         markLive: () => Promise.resolve(),
+        isRestoreLocked: () => Promise.resolve(false),
       } as never,
       metrics as never,
       { persistDebounceMs: 60_000, snapshotIntervalMs: 3_600_000, compactionThreshold: 200, flushConcurrency: 5 } as never,

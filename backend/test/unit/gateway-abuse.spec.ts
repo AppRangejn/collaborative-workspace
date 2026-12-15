@@ -18,6 +18,7 @@ import { RefreshTokensCleanupService } from '../../src/modules/auth/refresh-toke
 import { CollabSessionService } from '../../src/modules/collab-gateway/collab-session.service.js';
 import { CollabGateway } from '../../src/modules/collab-gateway/collab.gateway.js';
 import { fakeTicketStore, freshTicket } from './support/fake-ticket-store.js';
+import { generateTestKeyPair } from '../support/jwt-keys.js';
 
 const DOC = '0190c1d2-7a3b-7c4d-8e5f-0a1b2c3d4e5f';
 const metric = () => ({ inc: vi.fn(), dec: () => undefined, set: () => undefined, startTimer: () => () => undefined });
@@ -133,7 +134,7 @@ function sessions() {
     { lastSnapshotAt: () => Promise.resolve(new Date()) } as never,
     {} as never,
     {} as never,
-    { instanceId: 'a', on: () => undefined, publish: () => Promise.resolve(), markLive: () => Promise.resolve() } as never,
+    { instanceId: 'a', on: () => undefined, publish: () => Promise.resolve(), markLive: () => Promise.resolve(), isRestoreLocked: () => Promise.resolve(false) } as never,
     metrics as never,
     { persistDebounceMs: 60_000, snapshotIntervalMs: 3_600_000, compactionThreshold: 200, flushConcurrency: 5 } as never,
   );
@@ -241,20 +242,33 @@ describe('deployment secrets', () => {
     COLLAB_SNAPSHOT_INTERVAL_MS: 600000,
   };
   const developmentSecrets = {
-    JWT_ACCESS_SECRET: 'dev-access-secret-change-me-0123456789abcdef',
+    JWT_PRIVATE_KEY: 'MC4CAQAwBQYDK2VwBCIEII2JFNd4yJFLRfmI5dEviHmCNvAPPn+xazPFAo8blZH2',
+    JWT_PUBLIC_KEY: 'MCowBQYDK2VwAyEAbSE5mAoYqRIBqkkytVisWMHQ6UDbdm21jP10mxcVMrs=',
     JWT_REFRESH_SECRET: 'dev-refresh-secret-change-me-0123456789abcdef',
     FRONTEND_REVALIDATE_SECRET: 'dev-revalidate-secret-change-me',
+    INTERNAL_API_SECRET: 'dev-internal-api-secret-change-me',
     BILLING_WEBHOOK_SECRET: 'dev-billing-webhook-secret',
     S3_SECRET_KEY: 'minioadmin',
   };
   const strong = (seed: string) => `${seed}-9f3c1a7e5b2d4c6e8a0f1b3d5e7c9a2b`;
+  const keys = generateTestKeyPair();
   const realSecrets = {
-    JWT_ACCESS_SECRET: strong('a'),
+    JWT_PRIVATE_KEY: keys.privateKey,
+    JWT_PUBLIC_KEY: keys.publicKey,
     JWT_REFRESH_SECRET: strong('r'),
     FRONTEND_REVALIDATE_SECRET: strong('v'),
+    INTERNAL_API_SECRET: strong('i'),
     BILLING_WEBHOOK_SECRET: strong('b'),
     S3_SECRET_KEY: strong('s'),
     METRICS_TOKEN: strong('m'),
+  };
+  const errorOf = (env: Record<string, unknown>): string => {
+    try {
+      validateEnv(env);
+      return '';
+    } catch (thrown) {
+      return String(thrown);
+    }
   };
 
   it('the values from .env.example still work in development', () => {
@@ -263,22 +277,29 @@ describe('deployment secrets', () => {
 
   it('staging and production refuse to start with the development or template secrets', () => {
     for (const env of [AppEnv.Staging, AppEnv.Production]) {
-      const error = (() => {
-        try {
-          validateEnv({ ...base, ...developmentSecrets, METRICS_TOKEN: '<random-string-min-16-chars>', APP_ENV: env });
-          return '';
-        } catch (thrown) {
-          return String(thrown);
-        }
-      })();
-      for (const name of [...Object.keys(developmentSecrets), 'METRICS_TOKEN']) expect(error).toContain(`${name}: the development`);
+      const error = errorOf({ ...base, ...developmentSecrets, METRICS_TOKEN: '<random-string-min-16-chars>', APP_ENV: env });
+      const secrets = Object.keys(developmentSecrets).filter((name) => !name.startsWith('JWT_P'));
+      for (const name of [...secrets, 'METRICS_TOKEN']) expect(error).toContain(`${name}: the development`);
+      expect(error).toContain('JWT_PUBLIC_KEY: the development key pair');
     }
   });
 
-  it('staging refuses an access-token secret reused as another secret', () => {
-    expect(() =>
-      validateEnv({ ...base, ...realSecrets, FRONTEND_REVALIDATE_SECRET: realSecrets.JWT_ACCESS_SECRET, APP_ENV: AppEnv.Staging }),
-    ).toThrow(/JWT_ACCESS_SECRET: must not be reused/);
+  it('staging refuses a secret reused for another purpose', () => {
+    const error = errorOf({ ...base, ...realSecrets, INTERNAL_API_SECRET: realSecrets.FRONTEND_REVALIDATE_SECRET, APP_ENV: AppEnv.Staging });
+    expect(error).toMatch(/FRONTEND_REVALIDATE_SECRET: must not be reused as INTERNAL_API_SECRET/);
+  });
+
+  it('refuses a private key that does not match the public key, and keys that are not Ed25519', () => {
+    const other = generateTestKeyPair();
+    expect(errorOf({ ...base, ...realSecrets, JWT_PRIVATE_KEY: other.privateKey, APP_ENV: AppEnv.Development })).toContain(
+      'JWT_PRIVATE_KEY: does not match JWT_PUBLIC_KEY',
+    );
+    expect(errorOf({ ...base, ...realSecrets, JWT_PUBLIC_KEY: 'bm90LWEta2V5', APP_ENV: AppEnv.Development })).toContain('JWT_PUBLIC_KEY:');
+  });
+
+  it('processes without the private key (collab, worker) start with the public key alone', () => {
+    const { JWT_PRIVATE_KEY: _omitted, ...publicOnly } = realSecrets;
+    expect(() => validateEnv({ ...base, ...publicOnly, APP_ENV: AppEnv.Staging })).not.toThrow();
   });
 
   it('staging starts with real secrets', () => {

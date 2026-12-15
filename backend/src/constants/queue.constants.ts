@@ -5,6 +5,8 @@ export const QUEUES = {
   NOTIFICATIONS: 'notifications',
   STORAGE_CLEANUP: 'storage-cleanup',
   AUTH_CLEANUP: 'auth-cleanup',
+  DOCUMENT_PROJECTION: 'document-projection',
+  DOCUMENT_COMPACTION: 'document-compaction',
 } as const;
 
 export const QUEUE_WORKER_OPTIONS = { autorun: false } as const;
@@ -21,9 +23,15 @@ export const JOBS = {
   NOTIFY_WORKSPACE_INVITATION: 'notify-workspace-invitation',
   CLEANUP_STORAGE: 'cleanup-storage',
   CLEANUP_REFRESH_TOKENS: 'cleanup-refresh-tokens',
+  PROJECT_DOCUMENT: 'project-document',
+  COMPACT_DOCUMENT: 'compact-document',
+  CLEANUP_WORKSPACE_STORAGE: 'cleanup-workspace-storage',
 } as const;
 
 export const SEARCH_INDEX_DEBOUNCE_MS = 10_000;
 export const PAGE_REVALIDATION_DEBOUNCE_MS = 5_000;
 export const DEBOUNCE_RELEASE_MARGIN_MS = 500;
 export const PAGE_REVALIDATION_FOLLOW_UP_MS = 5_000;
+
+/** Delay between the last flush and recomputing title/text/blocks; flushes in that window share one job. */
+export const DOCUMENT_PROJECTION_DEBOUNCE_MS = 2_000;

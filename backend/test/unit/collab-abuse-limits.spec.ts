@@ -23,13 +23,13 @@ function service(seed: (doc: Y.Doc) => void = () => undefined) {
         seed(doc);
         return Promise.resolve({ doc, pendingUpdates: 0 });
       },
-      persist: (documentId: string) =>
+      append: (documentId: string) =>
         Promise.resolve({ documentId, workspaceId: 'ws-1', contentVersion: 1, titleChanged: false, contentChanged: true, stored: true, publicationSlug: null }),
     } as never,
     { lastSnapshotAt: () => Promise.resolve(new Date()), createSnapshot: () => Promise.resolve() } as never,
-    { contentChanged: () => Promise.resolve() } as never,
+    { contentChanged: () => Promise.resolve(), enqueueProjection: () => Promise.resolve() } as never,
     {} as never,
-    { instanceId: 'a', on: () => undefined, publish: () => Promise.resolve(), markLive: () => Promise.resolve() } as never,
+    { instanceId: 'a', on: () => undefined, publish: () => Promise.resolve(), markLive: () => Promise.resolve(), isRestoreLocked: () => Promise.resolve(false) } as never,
     {
       sessions: metric(),
       connections: metric(),
