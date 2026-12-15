@@ -1,7 +1,7 @@
 'use client';
 
 import type { Editor } from '@tiptap/react';
-import { Fragment, useId, useRef, useState } from 'react';
+import { Fragment, useId, useLayoutEffect, useRef, useState } from 'react';
 import { browserApi } from '@/lib/api/browser';
 import type { Comment, Thread, UserRef } from '@/lib/api/contracts';
 import { ApiError, errorMessage } from '@/lib/api/errors';
@@ -24,7 +24,7 @@ interface CommentsPanelProps {
   onClose: () => void;
 }
 
-function Composer({
+export function Composer({
   placeholder,
   mentionCandidates,
   onSubmit,
@@ -34,6 +34,8 @@ function Composer({
   onSubmit: (body: string, mentionedUserIds: string[]) => Promise<void>;
 }) {
   const textarea = useRef<HTMLTextAreaElement>(null);
+  /** Caret position to restore after the next render, set when a mention is inserted. */
+  const caretAfterRender = useRef<number | null>(null);
   const listId = useId();
   const [body, setBody] = useState('');
   const [picked, setPicked] = useState<UserRef[]>([]);
@@ -60,11 +62,21 @@ function Composer({
     setBody(edit.text);
     setPicked((current) => (current.some((existing) => existing.id === user.id) ? current : [...current, user]));
     setQuery(null);
-    requestAnimationFrame(() => {
-      element.focus();
-      element.setSelectionRange(edit.caret, edit.caret);
-    });
+    caretAfterRender.current = edit.caret;
   };
+
+  // Places the caret right after an inserted mention. This must run in the same commit that writes the new value
+  // (React moves the caret to the end when it sets a controlled value), before the browser handles the next key.
+  // A requestAnimationFrame here ran late (frames are throttled in background tabs and under load), after the user
+  // had typed on, and jumped the caret back behind the mention: "@Reviewer before launch" became "@Reviewer unchbefore la".
+  useLayoutEffect(() => {
+    const caret = caretAfterRender.current;
+    const element = textarea.current;
+    if (caret === null || !element) return;
+    caretAfterRender.current = null;
+    element.focus();
+    element.setSelectionRange(caret, caret);
+  });
 
   const onKeyDown = (event: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (!open) return;
